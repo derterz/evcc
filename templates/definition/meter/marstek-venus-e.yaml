@@ -50,8 +50,19 @@ params:
       en: Work mode for Normal state
       de: Work mode für Normal-Modus
     help:
-      en: 0=manual, 1=anti-feed, 2=trade mode.
-      de: 0=manuell, 1=Eigenverbrauch, 2=AI-Optimierung.
+      en: 0=manual, 1=anti-feed, 2=trade mode, evcc=power set by evcc, balancing the soc with the other batteries.
+      de: 0=manuell, 1=Eigenverbrauch, 2=AI-Optimierung, evcc=Leistung wird von evcc gesteuert und gleicht den Ladestand mit den anderen Speichern aus.
+  - name: minpower
+    type: int
+    unit: W
+    default: 100
+    advanced: true
+    description:
+      en: Minimum power
+      de: Mindestleistung
+    help:
+      en: Only with work mode evcc. Below this power the inverter is stopped to save its standby losses.
+      de: Nur mit Work mode evcc. Unterhalb dieser Leistung wird der Wechselrichter gestoppt, um seinen Eigenverbrauch zu sparen.
 render: |
   type: custom
   power:
@@ -101,5 +112,9 @@ render: |
       decode: uint16
     scale: 1
     {{- end }}
+  {{- if eq (toString .work_mode_normal) "evcc" }}
+  {{- include "marstek-batterypower" . }}
+  minPower: {{ .minpower }}
+  {{- end }}
   {{- include "marstek-batterymode" . }}
   {{- include "battery-params" . }}

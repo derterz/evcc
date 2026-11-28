@@ -44,6 +44,93 @@
             decode: uint16
 {{- end }}
 
+{{- define "marstek-batterypower" }}
+chargePower:
+  source: sequence
+  set:
+  # Enable RS485 Control Mode, also after a device restart
+  - source: const
+    value: 21930
+    set:
+      source: modbus
+      {{- include "modbus" . | indent 6 }}
+      register:
+        address: 42000 # RS485 Control Mode = Enabled
+        type: writesingle
+        decode: uint16
+  - source: ifelse
+    if:
+      source: sequence
+      set:
+      - source: const
+        value: 1
+        set:
+          source: modbus
+          {{- include "modbus" . | indent 10 }}
+          register:
+            address: 42010 # Force Charge/Discharge = Charge
+            type: writesingle
+            decode: uint16
+      - source: modbus
+        {{- include "modbus" . | indent 8 }}
+        register:
+          address: 42020 # Forcible Charge Power
+          type: writesingle
+          decode: uint16
+    else:
+      source: const
+      value: 0
+      set:
+        source: modbus
+        {{- include "modbus" . | indent 8 }}
+        register:
+          address: 42010 # Force Charge/Discharge = Stop
+          type: writesingle
+          decode: uint16
+dischargePower:
+  source: sequence
+  set:
+  # Enable RS485 Control Mode, also after a device restart
+  - source: const
+    value: 21930
+    set:
+      source: modbus
+      {{- include "modbus" . | indent 6 }}
+      register:
+        address: 42000 # RS485 Control Mode = Enabled
+        type: writesingle
+        decode: uint16
+  - source: ifelse
+    if:
+      source: sequence
+      set:
+      - source: const
+        value: 2
+        set:
+          source: modbus
+          {{- include "modbus" . | indent 10 }}
+          register:
+            address: 42010 # Force Charge/Discharge = Discharge
+            type: writesingle
+            decode: uint16
+      - source: modbus
+        {{- include "modbus" . | indent 8 }}
+        register:
+          address: 42021 # Forcible Discharge Power
+          type: writesingle
+          decode: uint16
+    else:
+      source: const
+      value: 0
+      set:
+        source: modbus
+        {{- include "modbus" . | indent 8 }}
+        register:
+          address: 42010 # Force Charge/Discharge = Stop
+          type: writesingle
+          decode: uint16
+{{- end }}
+
 {{- define "marstek-batterymode" }}
 batterymode:
   source: switch

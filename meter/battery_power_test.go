@@ -2,6 +2,7 @@ package meter
 
 import (
 	"fmt"
+	"maps"
 	"testing"
 
 	"github.com/evcc-io/evcc/api"
@@ -12,14 +13,20 @@ import (
 
 func TestMarstekBatteryPowerControl(t *testing.T) {
 	for _, tc := range []struct {
+		template   string
+		extra      map[string]any
 		workMode   any
 		controlled bool
 	}{
-		{1, false},
-		{"evcc", true},
+		{"marstek-venus-a", nil, 1, false},
+		{"marstek-venus-a", nil, "evcc", true},
+		{"marstek-venus-e", map[string]any{"generation": "2"}, 1, false},
+		{"marstek-venus-e", map[string]any{"generation": "2"}, "evcc", true},
+		{"marstek-venus-e", map[string]any{"generation": "3"}, 1, false},
+		{"marstek-venus-e", map[string]any{"generation": "3"}, "evcc", true},
 	} {
-		m, err := NewFromConfig(t.Context(), "template", map[string]any{
-			"template":          "marstek-venus-a",
+		other := map[string]any{
+			"template":          tc.template,
 			"usage":             "battery",
 			"modbus":            "tcpip",
 			"host":              "192.0.2.2",
@@ -27,11 +34,14 @@ func TestMarstekBatteryPowerControl(t *testing.T) {
 			"maxchargepower":    1500,
 			"maxdischargepower": 800,
 			"work_mode_normal":  tc.workMode,
-		})
-		require.NoError(t, err)
+		}
+		maps.Copy(other, tc.extra)
 
-		assert.Equal(t, tc.controlled, api.HasCap[api.BatteryPowerController](m), "work mode %v", tc.workMode)
-		assert.True(t, api.HasCap[api.BatteryController](m), "work mode %v", tc.workMode)
+		m, err := NewFromConfig(t.Context(), "template", other)
+		require.NoError(t, err, "%s %v %v", tc.template, tc.extra, tc.workMode)
+
+		assert.Equal(t, tc.controlled, api.HasCap[api.BatteryPowerController](m), "%s %v %v", tc.template, tc.extra, tc.workMode)
+		assert.True(t, api.HasCap[api.BatteryController](m), "%s %v %v", tc.template, tc.extra, tc.workMode)
 	}
 }
 
