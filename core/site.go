@@ -135,6 +135,7 @@ type Site struct {
 // siteState is the site's cached measurement state, updated once per meter cycle
 type siteState struct {
 	gridPower     float64            // Grid power
+	gridCurrents  []float64          // Grid phase currents (signed), nil if unknown
 	pvPower       float64            // PV power
 	excessDCPower float64            // PV excess DC charge power (hybrid only)
 	auxPower      float64            // Aux power
@@ -1122,6 +1123,10 @@ func (site *Site) updateGridMeter() error {
 		c.AddEnergy(mm.Energy, mm.ReturnEnergy, mm.Power)
 	}
 
+	site.Lock()
+	site.gridCurrents = mm.Currents
+	site.Unlock()
+
 	site.publish(keys.Grid, mm)
 
 	return nil
@@ -1454,7 +1459,8 @@ func (site *Site) updatePower(lp updater, state siteState, totalChargePower floa
 	homePower = max(homePower, 0)
 	site.publish(keys.HomePower, homePower)
 	// battery dispatch input, independent of how the batteries currently share it
-	site.recordConsumption(time.Now(), homePower+totalChargePower)
+	maxImport, maxExport := site.gridLimits(state.gridPower, state.gridCurrents)
+	site.recordConsumption(time.Now(), homePower+totalChargePower, maxImport, maxExport)
 
 	if homePower > 0 {
 		if err := site.collectors[metrics.Home].AddEnergy(nil, nil, homePower); err != nil {

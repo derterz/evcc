@@ -764,6 +764,41 @@ func TestBatteryGridChargeExemptMixed(t *testing.T) {
 	assert.False(t, site.batteryCircuitManaged())
 }
 
+// TestBatteryGridChargeDispatched ensures a battery with power control needs no circuit headroom to start
+// grid charging, the dispatch limits its charge power to the grid headroom
+func TestBatteryGridChargeDispatched(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	batCon := batteryControllerMock(ctrl)
+	bat := &struct {
+		api.Meter
+		api.BatteryController
+		api.BatteryPowerLimiter
+		api.BatteryPowerController
+	}{
+		BatteryController:      batCon,
+		BatteryPowerLimiter:    &mockBatteryPowerLimiter{charge: 5000},
+		BatteryPowerController: &dispatchMeter{},
+	}
+
+	circuit := api.NewMockCircuit(ctrl)
+	circuit.EXPECT().HasMeter().Return(true).AnyTimes()
+
+	site := &Site{
+		log:           util.NewLogger("foo"),
+		batteryMeters: []config.Device[api.Meter]{config.NewStaticDevice(config.Named{}, api.Meter(bat))},
+		circuit:       circuit,
+		batteryMode:   api.BatteryNormal,
+	}
+
+	assert.False(t, site.batteryCircuitManaged())
+	assert.Zero(t, site.batteryMaxChargePower())
+
+	batCon.EXPECT().SetBatteryMode(api.BatteryCharge).Times(1)
+	assert.False(t, site.updateBatteryMode(true, false, api.Rate{}), "loadpoints keep their headroom")
+	assert.Equal(t, api.BatteryCharge, site.GetBatteryMode())
+}
+
 // TestBatteryGridDischargeEvFastCharging ensures grid discharge is held back while an EV
 // is fast charging, regardless of the (opt-in, off by default) batteryDischargeControl
 // toggle - forcing the battery to sell while an EV needs a fast charge is a materially

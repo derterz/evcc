@@ -11,6 +11,7 @@ import (
 	"github.com/evcc-io/evcc/core/types"
 	"github.com/evcc-io/evcc/util"
 	"github.com/evcc-io/evcc/util/config"
+	"github.com/evcc-io/evcc/util/grid"
 )
 
 const (
@@ -77,6 +78,17 @@ func newDispatchBattery(log *util.Logger, m types.Measurement, mode api.BatteryM
 	}
 	if mode == api.BatteryHoldCharge || b.scaledSoc >= 1 {
 		b.minAC = max(-maxCharge, min(b.maxAC, target))
+	}
+
+	// forced modes prefer their AC limit, the grid headroom may only reduce it down to 0. The own pv is ignored:
+	// the limits mix AC and battery power, separate limits would tell how much pv the battery can take beyond the AC charge.
+	switch mode {
+	case api.BatteryCharge:
+		b.maxAC = max(b.minAC, min(b.maxAC, 0))
+		b.targetCharge = pv - b.minAC // preferred is minAC
+	case api.BatteryDischarge:
+		b.minAC = min(b.maxAC, max(b.minAC, 0))
+		b.targetCharge = pv - b.maxAC // preferred is maxAC
 	}
 
 	// only what is reachable within the limits, beyond the pv the battery passes anyway
@@ -226,18 +238,56 @@ func distributeBatteryPower(bb []dispatchBattery, stopped []bool, total float64)
 }
 
 type consumptionSample struct {
-	ts    time.Time
-	power float64
+	ts                   time.Time
+	power                float64
+	maxImport, maxExport float64 // grid power range possible at the time, export negative, infinite if unlimited
 }
 
-// recordConsumption adds a consumption sample to the dispatch window and drops samples older than the window
-func (site *Site) recordConsumption(now time.Time, power float64) {
-	if !isFinite(power) || power < 0 {
+// recordConsumption adds a consumption sample with the grid power range possible at the time
+// to the dispatch window and drops samples older than the window
+func (site *Site) recordConsumption(now time.Time, power, maxImport, maxExport float64) {
+	if !isFinite(power) || power < 0 || math.IsNaN(maxImport) || math.IsNaN(maxExport) {
 		return
 	}
 
-	site.consumptionWindow = append(site.consumptionWindow, consumptionSample{now, power})
+	site.consumptionWindow = append(site.consumptionWindow, consumptionSample{now, power, maxImport, maxExport})
 	site.pruneConsumption(now)
+}
+
+// gridLimits returns the grid power range possible at the moment, export negative, infinite if unlimited.
+// Beyond the power limits, the phase with the least current headroom limits the change from gridPower:
+// a single-phase battery may be connected to any phase.
+func (site *Site) gridLimits(gridPower float64, currents []float64) (float64, float64) {
+	maxImport, maxExport := math.Inf(1), math.Inf(-1)
+
+	if limit := site.GetGridExportLimit(); limit > 0 {
+		maxExport = -limit
+	}
+
+	// a meterless circuit's limits apply to its loadpoints only
+	if site.circuit == nil || !site.circuit.HasMeter() {
+		return maxImport, maxExport
+	}
+
+	if limit := site.circuit.EffectiveMaxPower(); limit > 0 {
+		maxImport = limit
+	}
+
+	maxCurrent := site.circuit.GetMaxCurrent()
+	if maxCurrent <= 0 || len(currents) == 0 || !isFinite(gridPower) {
+		return maxImport, maxExport
+	}
+
+	importHeadroom, exportHeadroom := math.Inf(1), math.Inf(1)
+	for _, i := range currents {
+		if !isFinite(i) {
+			return maxImport, maxExport
+		}
+		importHeadroom = min(importHeadroom, (maxCurrent-i)*grid.Voltage)
+		exportHeadroom = min(exportHeadroom, (maxCurrent+i)*grid.Voltage)
+	}
+
+	return min(maxImport, gridPower+importHeadroom), max(maxExport, gridPower-exportHeadroom)
 }
 
 // pruneConsumption drops samples older than the window
@@ -247,15 +297,15 @@ func (site *Site) pruneConsumption(now time.Time) {
 	})
 }
 
-// consumptionPercentiles returns the low and high percentile of consumption within the window
-func (site *Site) consumptionPercentiles() (float64, float64) {
+// windowPercentiles returns the low and high percentile of a sample value within the window
+func (site *Site) windowPercentiles(value func(consumptionSample) float64) (float64, float64) {
 	if len(site.consumptionWindow) == 0 {
 		return 0, 0
 	}
 
 	vals := make([]float64, 0, len(site.consumptionWindow))
 	for _, s := range site.consumptionWindow {
-		vals = append(vals, s.power)
+		vals = append(vals, value(s))
 	}
 	slices.Sort(vals)
 
@@ -263,17 +313,36 @@ func (site *Site) consumptionPercentiles() (float64, float64) {
 	return vals[int(math.Floor(dispatchPercentile*n))], vals[int(math.Ceil((1-dispatchPercentile)*n))]
 }
 
+// consumptionPercentiles returns the low and high percentile of consumption within the window
+func (site *Site) consumptionPercentiles() (float64, float64) {
+	return site.windowPercentiles(func(s consumptionSample) float64 { return s.power })
+}
+
+// gridLimitPercentiles returns the grid power range possible within the window, the narrow end of the percentiles
+func (site *Site) gridLimitPercentiles() (float64, float64) {
+	maxImport, _ := site.windowPercentiles(func(s consumptionSample) float64 { return s.maxImport })
+	_, maxExport := site.windowPercentiles(func(s consumptionSample) float64 { return s.maxExport })
+	return maxImport, maxExport
+}
+
 // dispatchTotal returns the AC power the batteries cover together for the low and high consumption.
-// Their target charge is exchanged with the grid. Beyond their preferred power they only discharge
+// Forced charge or discharge aims for the max grid import or export, the grid covers the consumption.
+// Otherwise their target charge is exchanged with the grid. Beyond their preferred power they only discharge
 // if even the low consumption is a deficit and only charge if even the high consumption is a surplus.
-func dispatchTotal(bb []dispatchBattery, low, high float64) float64 {
-	var preferred, targetCharge float64
+func dispatchTotal(bb []dispatchBattery, direction api.BatteryMode, low, high, maxImport, maxExport float64) float64 {
+	var preferred, targetCharge, minAC, maxAC float64
 	for _, b := range bb {
 		preferred += b.preferred()
 		targetCharge += b.targetCharge
+		minAC += b.minAC
+		maxAC += b.maxAC
 	}
 
 	switch {
+	case direction == api.BatteryCharge:
+		return max(minAC, min(maxAC, high-maxImport))
+	case direction == api.BatteryDischarge:
+		return max(minAC, min(maxAC, low-maxExport))
 	case low-targetCharge > preferred:
 		return low - targetCharge
 	case high-targetCharge < preferred:
@@ -283,15 +352,42 @@ func dispatchTotal(bb []dispatchBattery, low, high float64) float64 {
 	}
 }
 
-// dispatchMode returns the battery's mode and if it takes part in the dispatch.
+// dispatchMode returns the battery's mode and if it is a forced charge or discharge
 func (site *Site) dispatchMode(dev config.Device[api.Meter]) (api.BatteryMode, bool) {
 	mode := site.batteryModeApplied[dev.Config().Name]
 	if mode == api.BatteryUnknown {
 		mode = site.GetBatteryMode()
 	}
 
-	ok := mode != api.BatteryCharge && mode != api.BatteryDischarge
-	return mode, ok
+	return mode, isForcedMode(mode)
+}
+
+// isForcedMode returns if the mode charges from or discharges to the grid
+func isForcedMode(mode api.BatteryMode) bool {
+	return mode == api.BatteryCharge || mode == api.BatteryDischarge
+}
+
+// dispatchDirection returns charge or discharge if only one of them is applied, otherwise normal
+func dispatchDirection(modes []api.BatteryMode) api.BatteryMode {
+	charge := slices.Contains(modes, api.BatteryCharge)
+	discharge := slices.Contains(modes, api.BatteryDischarge)
+
+	switch {
+	case charge && !discharge:
+		return api.BatteryCharge
+	case discharge && !charge:
+		return api.BatteryDischarge
+	default:
+		return api.BatteryNormal
+	}
+}
+
+// directedMode returns the mode the battery is dispatched in: a forced mode only acts in its direction
+func directedMode(mode, direction api.BatteryMode) api.BatteryMode {
+	if isForcedMode(mode) && mode != direction {
+		return api.BatteryNormal
+	}
+	return mode
 }
 
 // dispatchBatteries applies power setpoints to batteries that accept them and stops those that left the dispatch
@@ -311,7 +407,8 @@ func (site *Site) releaseBatteries(dispatched map[string]bool) {
 			continue
 		}
 
-		if _, ok := site.dispatchMode(dev); !ok {
+		// a forced mode keeps the power its mode applied
+		if _, forced := site.dispatchMode(dev); forced {
 			continue
 		}
 
@@ -388,7 +485,7 @@ func (site *Site) applyBatteryDispatch(now time.Time) map[string]bool {
 			additionalPv -= pvs[i]
 		}
 
-		if _, ok := site.dispatchMode(dev); ok && hasSoc(devices[i]) {
+		if hasSoc(devices[i]) {
 			ctrls[i] = ctrl
 			foundControlled = true
 		}
@@ -398,7 +495,14 @@ func (site *Site) applyBatteryDispatch(now time.Time) map[string]bool {
 		return nil
 	}
 
+	modes := make([]api.BatteryMode, len(devices))
+	for i, dev := range site.batteryMeters {
+		modes[i], _ = site.dispatchMode(dev)
+	}
+	direction := dispatchDirection(modes)
+
 	low, high := site.consumptionPercentiles()
+	maxImport, maxExport := site.gridLimitPercentiles()
 
 	defaultCapacity := float64(dispatchDefaultCapacity)
 	if known > 0 {
@@ -422,7 +526,7 @@ func (site *Site) applyBatteryDispatch(now time.Time) map[string]bool {
 
 	for i, dev := range site.batteryMeters {
 		m := devices[i]
-		mode, modeOk := site.dispatchMode(dev)
+		mode, forced := site.dispatchMode(dev)
 
 		capacity, ok := measuredCapacity(m)
 		if !ok {
@@ -437,7 +541,7 @@ func (site *Site) applyBatteryDispatch(now time.Time) map[string]bool {
 
 		var b dispatchBattery
 		switch {
-		case !modeOk:
+		case forced && ctrls[i] == nil:
 			// a forced mode owns the device, the others take its current power as given
 			ac := pv
 			if isFinite(m.Power) {
@@ -466,9 +570,15 @@ func (site *Site) applyBatteryDispatch(now time.Time) map[string]bool {
 				maxCharge = 0
 			}
 
-			b = newDispatchBattery(site.log, m, mode, capacity, maxCharge, maxDischarge, pv)
+			b = newDispatchBattery(site.log, m, directedMode(mode, direction), capacity, maxCharge, maxDischarge, pv)
 			if ctrls[i] != nil {
 				b.minPower = ctrls[i].MinBatteryPower()
+			}
+
+			// only the batteries in the forced direction take up the grid headroom
+			if direction != api.BatteryNormal && b.mode != direction {
+				p := b.preferred()
+				b.minAC, b.maxAC = p, p
 			}
 		}
 
@@ -479,8 +589,8 @@ func (site *Site) applyBatteryDispatch(now time.Time) map[string]bool {
 	}
 
 	// the uncontrolled batteries are not set, they take whatever is left
-	total := dispatchTotal(bb, low, high)
-	site.log.DEBUG.Printf("battery dispatch: consumption %.0f..%.0fW, total %.0fW", low, high, total)
+	total := dispatchTotal(bb, direction, low, high, maxImport, maxExport)
+	site.log.DEBUG.Printf("battery dispatch: %s, consumption %.0f..%.0fW, grid %.0f..%.0fW, total %.0fW", direction, low, high, maxExport, maxImport, total)
 
 	dispatched := make(map[string]bool)
 

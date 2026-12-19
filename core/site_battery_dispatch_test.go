@@ -14,6 +14,7 @@ import (
 	"github.com/evcc-io/evcc/util/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 )
 
 var testLog = util.NewLogger("test")
@@ -168,6 +169,11 @@ func TestNewDispatchBattery(t *testing.T) {
 		{"above max soc discharges", controlled(95, 300, api.BatteryNormal), 1.0625, 700, 800, 700, -400},
 		{"at 100% at max power", controlled(100, 300, api.BatteryNormal), 1.125, 800, 800, 800, -500},
 		{"pv beyond max discharge", controlled(50, 1000, api.BatteryNormal), 0.5, -1500, 800, 800, 0},
+		{"charge at max charge, pv ignored", controlled(50, 200, api.BatteryCharge), 0.5, -1500, 0, -1500, 1700},
+		{"charge below min soc", controlled(5, 200, api.BatteryCharge), -0.0625, -1500, -550, -1500, 1700},
+		{"discharge at max discharge, pv ignored", controlled(50, 200, api.BatteryDischarge), 0.5, 0, 800, 800, -600},
+		{"discharge with pv beyond max discharge", controlled(50, 1000, api.BatteryDischarge), 0.5, 0, 800, 800, 0},
+		{"discharge above max soc", controlled(95, 300, api.BatteryDischarge), 1.0625, 700, 800, 800, -500},
 		{"charges from own pv only", newDispatchBattery(testLog, measurement(50, 10, 90, 5), api.BatteryNormal, 5, 0, 800, 300), 0.5, 0, 800, 300, 0},
 		{"charges from own pv only, full", newDispatchBattery(testLog, measurement(95, 10, 90, 5), api.BatteryNormal, 5, 0, 800, 300), 1.0625, 700, 800, 700, -400},
 	} {
@@ -217,7 +223,7 @@ func TestConsumptionPercentile(t *testing.T) {
 		site := &Site{}
 		now := time.Now()
 		for i, p := range vals {
-			site.recordConsumption(now.Add(time.Duration(i)*time.Minute), p)
+			site.recordConsumption(now.Add(time.Duration(i)*time.Minute), p, math.Inf(1), math.Inf(-1))
 		}
 		return site
 	}
@@ -228,9 +234,11 @@ func TestConsumptionPercentile(t *testing.T) {
 
 	// invalid samples are not recorded
 	site := &Site{}
-	site.recordConsumption(time.Now(), math.NaN())
-	site.recordConsumption(time.Now(), math.Inf(-1))
-	site.recordConsumption(time.Now(), -100)
+	site.recordConsumption(time.Now(), math.NaN(), 0, 0)
+	site.recordConsumption(time.Now(), math.Inf(-1), 0, 0)
+	site.recordConsumption(time.Now(), -100, 0, 0)
+	site.recordConsumption(time.Now(), 100, math.NaN(), 0)
+	site.recordConsumption(time.Now(), 100, 0, math.NaN())
 	assert.Empty(t, site.consumptionWindow)
 
 	// samples older than the window are dropped
@@ -254,14 +262,143 @@ func TestDispatchTotal(t *testing.T) {
 		newDispatchBattery(testLog, measurement(55, 10, 100, 10), api.BatteryNormal, 10, 0, 5800, 800),
 	}
 
-	assert.Equal(t, 1500.0, dispatchTotal(bb, 1500, 2500), "deficit: low consumption")
-	assert.Equal(t, 600.0, dispatchTotal(bb, 300, 600), "surplus: high consumption")
-	assert.Equal(t, 1000.0, dispatchTotal(bb, 300, 1800), "fluctuating: preferred")
+	normal := func(low, high float64) float64 {
+		return dispatchTotal(bb, api.BatteryNormal, low, high, 1000, -1000)
+	}
+
+	// grid limits don't act in normal mode
+	assert.Equal(t, 1500.0, normal(1500, 2500), "deficit: low consumption")
+	assert.Equal(t, 600.0, normal(300, 600), "surplus: high consumption")
+	assert.Equal(t, 1000.0, normal(300, 1800), "fluctuating: preferred")
 
 	// below min soc charging 750W from the grid, preferred -550W
 	bb[0] = newDispatchBattery(testLog, measurement(5, 10, 100, 5), api.BatteryNormal, 5, 1500, 800, 200)
-	assert.Equal(t, 750.0, dispatchTotal(bb, 1500, 2500), "target charge not covered by the others")
-	assert.Equal(t, -150.0, dispatchTotal(bb, 300, 600), "target charge with surplus")
+	assert.Equal(t, 750.0, normal(1500, 2500), "target charge not covered by the others")
+	assert.Equal(t, -150.0, normal(300, 600), "target charge with surplus")
+}
+
+func TestDispatchTotalForced(t *testing.T) {
+	inf := math.Inf(1)
+
+	// charging -1500..0W next to a battery pinned charging 1000W
+	charge := []dispatchBattery{
+		newDispatchBattery(testLog, measurement(50, 10, 100, 5), api.BatteryCharge, 5, 1500, 800, 200),
+		pinnedDispatchBattery(testLog, types.Measurement{}, api.BatteryCharge, 5, 0, -1000),
+	}
+
+	for _, tc := range []struct {
+		name      string
+		maxImport float64
+		res       float64
+	}{
+		{"unlimited: max charge", inf, -2500},
+		{"limit beyond max charge", 4000, -2500},
+		{"limit within charge range", 2500, -1500},
+		{"over limit: stopped", 500, -1000},
+	} {
+		assert.Equal(t, tc.res, dispatchTotal(charge, api.BatteryCharge, 500, 1000, tc.maxImport, -inf), "charge: "+tc.name)
+	}
+
+	// discharging 0..800W
+	discharge := []dispatchBattery{
+		newDispatchBattery(testLog, measurement(50, 10, 100, 5), api.BatteryDischarge, 5, 1500, 800, 200),
+	}
+
+	for _, tc := range []struct {
+		name      string
+		maxExport float64
+		res       float64
+	}{
+		{"unlimited: max discharge", -inf, 800},
+		{"limit beyond max discharge", -600, 800},
+		{"limit within discharge range", -200, 500},
+		{"import required: stopped", 400, 0},
+	} {
+		assert.Equal(t, tc.res, dispatchTotal(discharge, api.BatteryDischarge, 300, 1000, inf, tc.maxExport), "discharge: "+tc.name)
+	}
+}
+
+func TestDispatchDirection(t *testing.T) {
+	const (
+		normal    = api.BatteryNormal
+		hold      = api.BatteryHoldDischarge
+		charge    = api.BatteryCharge
+		discharge = api.BatteryDischarge
+	)
+
+	for _, tc := range []struct {
+		modes []api.BatteryMode
+		res   api.BatteryMode
+	}{
+		{nil, normal},
+		{[]api.BatteryMode{normal, hold}, normal},
+		{[]api.BatteryMode{charge}, charge},
+		{[]api.BatteryMode{charge, hold, normal}, charge},
+		{[]api.BatteryMode{discharge, api.BatteryHoldCharge}, discharge},
+		{[]api.BatteryMode{charge, discharge}, normal},
+	} {
+		assert.Equal(t, tc.res, dispatchDirection(tc.modes), "%v", tc.modes)
+	}
+
+	assert.Equal(t, charge, directedMode(charge, charge))
+	assert.Equal(t, normal, directedMode(charge, normal))
+	assert.Equal(t, normal, directedMode(discharge, charge))
+	assert.Equal(t, hold, directedMode(hold, charge))
+}
+
+func TestGridLimits(t *testing.T) {
+	inf := math.Inf(1)
+
+	for _, tc := range []struct {
+		name                 string
+		exportLimit          float64
+		circuit              bool
+		meterless            bool
+		maxPower, maxCurrent float64
+		currents             []float64
+		maxImport, maxExport float64
+	}{
+		{name: "unlimited", maxImport: inf, maxExport: -inf},
+		{name: "export limit", exportLimit: 4000, maxImport: inf, maxExport: -4000},
+		{name: "circuit power", circuit: true, maxPower: 10000, maxImport: 10000, maxExport: -inf},
+		{name: "meterless circuit ignored", circuit: true, meterless: true, maxPower: 10000, maxCurrent: 25, currents: []float64{10, 20, -5}, maxImport: inf, maxExport: -inf},
+		// import headroom 5A on L2, export headroom 20A on L3 from 3000W
+		{name: "phase currents", circuit: true, maxCurrent: 25, currents: []float64{10, 20, -5}, maxImport: 4150, maxExport: -1600},
+		{name: "phase currents within power limits", circuit: true, exportLimit: 1000, maxPower: 4000, maxCurrent: 25, currents: []float64{10, 20, -5}, maxImport: 4000, maxExport: -1000},
+		{name: "over current: discharge", circuit: true, maxCurrent: 16, currents: []float64{20, 0, 0}, maxImport: 2080, maxExport: -680},
+		{name: "phase currents unknown", circuit: true, maxPower: 10000, maxCurrent: 25, maxImport: 10000, maxExport: -inf},
+		{name: "invalid phase current", circuit: true, maxCurrent: 25, currents: []float64{10, math.NaN(), 0}, maxImport: inf, maxExport: -inf},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			site := &Site{log: testLog, gridExportLimit: tc.exportLimit}
+
+			if tc.circuit {
+				circuit := api.NewMockCircuit(gomock.NewController(t))
+				circuit.EXPECT().HasMeter().Return(!tc.meterless).AnyTimes()
+				circuit.EXPECT().EffectiveMaxPower().Return(tc.maxPower).AnyTimes()
+				circuit.EXPECT().GetMaxCurrent().Return(tc.maxCurrent).AnyTimes()
+				site.circuit = circuit
+			}
+
+			maxImport, maxExport := site.gridLimits(3000, tc.currents)
+			assert.Equal(t, tc.maxImport, maxImport, "import")
+			assert.Equal(t, tc.maxExport, maxExport, "export")
+		})
+	}
+}
+
+func TestGridLimitPercentiles(t *testing.T) {
+	site := &Site{}
+	now := time.Now()
+	for i, p := range []float64{4000, 3000, 9000, 5000, 6000} {
+		site.recordConsumption(now.Add(time.Duration(i)*time.Second), 500, p, -p)
+	}
+	site.recordConsumption(now.Add(time.Minute), 500, math.Inf(1), math.Inf(-1))
+
+	// the narrow end: low percentile of import, high percentile of export
+	maxImport, maxExport := site.gridLimitPercentiles()
+	assert.Equal(t, 3000.0, maxImport)
+	assert.Equal(t, -3000.0, maxExport)
 }
 
 type dispatchMeter struct {
@@ -298,22 +435,26 @@ func pick[T any](s []T, idx []int) []T {
 }
 
 func TestDispatchBatteries(t *testing.T) {
+	inf := math.Inf(1)
+
+	// usable capacities 4.5 each for the controlled batteries, 9 and 6 for the average of 5, 10 and 5 kWh,
+	// the 800W pv not from a controlled battery is shared by the uncontrolled ones: 480 and 320W
 	setup := func(consumption float64) (*Site, *dispatchMeter, *dispatchMeter, *dispatchMeter) {
 		ctrl := &dispatchMeter{Meter: &mockMeter{}, pv: 200}
 		noSoc := &dispatchMeter{Meter: &mockMeter{}}
-		forced := &dispatchMeter{Meter: &mockMeter{}}
+		other := &dispatchMeter{Meter: &mockMeter{}}
 
 		site := &Site{
 			log:                util.NewLogger("test"),
 			batteryMode:        api.BatteryNormal,
-			batteryModeApplied: map[string]api.BatteryMode{"forced": api.BatteryCharge},
+			batteryModeApplied: map[string]api.BatteryMode{},
 		}
 		site.batteryMeters = []config.Device[api.Meter]{
 			config.NewStaticDevice[api.Meter](config.Named{Name: "ctrl"}, ctrl),
 			config.NewStaticDevice[api.Meter](config.Named{Name: "uncontrolled"}, &mockBatteryPowerLimiter{Meter: &mockMeter{}, charge: 5000, discharge: 5000}),
 			config.NewStaticDevice[api.Meter](config.Named{Name: "unknown"}, &mockMeter{}),
 			config.NewStaticDevice[api.Meter](config.Named{Name: "nosoc"}, noSoc),
-			config.NewStaticDevice[api.Meter](config.Named{Name: "forced"}, forced),
+			config.NewStaticDevice[api.Meter](config.Named{Name: "other"}, other),
 		}
 		site.pvPower = 1000
 		site.battery.Devices = []types.Measurement{
@@ -323,21 +464,28 @@ func TestDispatchBatteries(t *testing.T) {
 			{},
 			measurement(55, 10, 100, 5),
 		}
-		site.recordConsumption(time.Now(), consumption)
+		site.recordConsumption(time.Now(), consumption, inf, -inf)
 
-		return site, ctrl, noSoc, forced
+		return site, ctrl, noSoc, other
+	}
+
+	// withGridLimits replaces the window by a single sample
+	withGridLimits := func(site *Site, consumption, maxImport, maxExport float64) {
+		site.consumptionWindow = nil
+		site.recordConsumption(time.Now(), consumption, maxImport, maxExport)
 	}
 
 	t.Run("unknown capacity is the average", func(t *testing.T) {
-		// usable capacities 4.5, 9 and 6 for the average of 5, 10 and 5 kWh, consumption beyond pv is split by them
-		site, ctrl, noSoc, forced := setup(2000)
+		site, ctrl, noSoc, other := setup(2000)
 		site.dispatchBatteries()
 
 		if assert.Len(t, ctrl.set, 1) {
-			assert.InDelta(t, 200+1000*4.5/19.5, ctrl.set[0], 1e-6)
+			assert.InDelta(t, 200+1000*4.5/24, ctrl.set[0], 1e-6)
+		}
+		if assert.Len(t, other.set, 1) {
+			assert.InDelta(t, 1000*4.5/24, other.set[0], 1e-6)
 		}
 		assert.Empty(t, noSoc.set, "no soc")
-		assert.Empty(t, forced.set, "forced mode")
 		assert.True(t, site.batteryDispatched["ctrl"])
 	})
 
@@ -346,46 +494,20 @@ func TestDispatchBatteries(t *testing.T) {
 		site.dispatchBatteries()
 
 		if assert.Len(t, ctrl.set, 1) {
-			assert.InDelta(t, 200-1000*4.5/19.5, ctrl.set[0], 1e-6)
+			assert.InDelta(t, 200-1000*4.5/24, ctrl.set[0], 1e-6)
 		}
 	})
 
 	t.Run("no uncontrolled battery: other pv covers consumption", func(t *testing.T) {
-		// 800W pv not from the controlled battery leaves 300W surplus
-		site, ctrl, _, _ := setup(500)
+		// 800W pv not from the controlled batteries leaves 300W surplus, the emptier battery takes it
+		site, ctrl, _, other := setup(500)
 		keep := []int{0, 3, 4}
 		site.batteryMeters = pick(site.batteryMeters, keep)
 		site.battery.Devices = pick(site.battery.Devices, keep)
 		site.dispatchBatteries()
 
-		if assert.Len(t, ctrl.set, 1) {
-			assert.InDelta(t, -300, ctrl.set[0], 1e-6)
-		}
-	})
-
-	t.Run("forced battery's power taken as given", func(t *testing.T) {
-		// the forced battery discharges 500W, the others share the remaining 500W beyond their pv
-		site, ctrl, _, forced := setup(2000)
-		site.battery.Devices[4].Power = 500
-		site.dispatchBatteries()
-
-		if assert.Len(t, ctrl.set, 1) {
-			assert.InDelta(t, 200+500*4.5/19.5, ctrl.set[0], 1e-6)
-		}
-		assert.Empty(t, forced.set)
-	})
-
-	t.Run("forced uncontrolled battery's pv not counted as external", func(t *testing.T) {
-		// both uncontrolled batteries store their 800W pv, so the controlled one covers the consumption
-		site, ctrl, _, _ := setup(500)
-		site.batteryModeApplied["uncontrolled"] = api.BatteryCharge
-		site.batteryModeApplied["unknown"] = api.BatteryCharge
-		site.battery.Devices[1].Power = -480
-		site.battery.Devices[2].Power = -320
-		site.dispatchBatteries()
-
-		if assert.Len(t, ctrl.set, 1) {
-			assert.InDelta(t, 500, ctrl.set[0], 1e-6)
+		if assert.Len(t, ctrl.set, 1) && assert.Len(t, other.set, 1) {
+			assert.InDelta(t, -300, ctrl.set[0]+other.set[0], 1e-6)
 		}
 	})
 
@@ -397,14 +519,14 @@ func TestDispatchBatteries(t *testing.T) {
 		site.dispatchBatteries()
 
 		if assert.Len(t, ctrl.set, 1) {
-			assert.InDelta(t, 200+700*4.5/19.5, ctrl.set[0], 1e-6)
+			assert.InDelta(t, 200+700*4.5/24, ctrl.set[0], 1e-6)
 		}
 		assert.Empty(t, noSoc.set)
 	})
 
 	t.Run("fluctuating consumption: own pv only", func(t *testing.T) {
 		site, ctrl, _, _ := setup(300)
-		site.recordConsumption(time.Now(), 1800)
+		site.recordConsumption(time.Now(), 1800, inf, -inf)
 		site.dispatchBatteries()
 
 		if assert.Len(t, ctrl.set, 1) {
@@ -412,12 +534,85 @@ func TestDispatchBatteries(t *testing.T) {
 		}
 	})
 
+	t.Run("charge: max charge without grid limit", func(t *testing.T) {
+		// the battery not in charge mode keeps its preferred power
+		site, ctrl, _, other := setup(2000)
+		site.batteryModeApplied["other"] = api.BatteryCharge
+		site.dispatchBatteries()
+
+		assert.Equal(t, []float64{-1500}, other.set)
+		assert.Equal(t, []float64{200}, ctrl.set)
+	})
+
+	t.Run("charge: grid import limit", func(t *testing.T) {
+		// the others cover 1000W, 800W charge reaches 1800W import
+		site, ctrl, _, other := setup(2000)
+		site.batteryModeApplied["other"] = api.BatteryCharge
+		withGridLimits(site, 2000, 1800, -inf)
+		site.dispatchBatteries()
+
+		if assert.Len(t, other.set, 1) {
+			assert.InDelta(t, -800, other.set[0], 1e-6)
+		}
+		assert.Equal(t, []float64{200}, ctrl.set)
+	})
+
+	t.Run("charge: headroom shared with a forced uncontrolled battery", func(t *testing.T) {
+		// the uncontrolled battery charges 2000W from the grid and passes its 480W pv, -1520W pinned,
+		// the unknown battery passes 320W, 2500W charge in total reach 3000W import
+		site, ctrl, _, _ := setup(500)
+		site.batteryModeApplied["ctrl"] = api.BatteryCharge
+		site.batteryModeApplied["uncontrolled"] = api.BatteryCharge
+		site.battery.Devices[1].Power = -2000
+		withGridLimits(site, 500, 3000, -inf)
+		site.dispatchBatteries()
+
+		if assert.Len(t, ctrl.set, 1) {
+			assert.InDelta(t, -1300, ctrl.set[0], 1e-6)
+		}
+	})
+
+	t.Run("discharge: grid export limit", func(t *testing.T) {
+		// the others feed in 1000W, 100W discharge reach 600W export
+		site, ctrl, _, other := setup(500)
+		site.batteryModeApplied["other"] = api.BatteryDischarge
+		withGridLimits(site, 500, inf, -600)
+		site.dispatchBatteries()
+
+		if assert.Len(t, other.set, 1) {
+			assert.InDelta(t, 100, other.set[0], 1e-6)
+		}
+		assert.Equal(t, []float64{200}, ctrl.set)
+	})
+
+	t.Run("discharge: max discharge without grid limit", func(t *testing.T) {
+		site, _, _, other := setup(500)
+		site.batteryModeApplied["other"] = api.BatteryDischarge
+		site.dispatchBatteries()
+
+		assert.Equal(t, []float64{800}, other.set)
+	})
+
+	t.Run("charge and discharge: normal", func(t *testing.T) {
+		site, ctrl, _, other := setup(2000)
+		site.batteryModeApplied["ctrl"] = api.BatteryCharge
+		site.batteryModeApplied["other"] = api.BatteryDischarge
+		site.dispatchBatteries()
+
+		if assert.Len(t, ctrl.set, 1) && assert.Len(t, other.set, 1) {
+			assert.InDelta(t, 200+1000*4.5/24, ctrl.set[0], 1e-6)
+			assert.InDelta(t, 1000*4.5/24, other.set[0], 1e-6)
+		}
+	})
+
 	t.Run("nothing controlled", func(t *testing.T) {
-		site, ctrl, _, _ := setup(1000)
-		site.batteryModeApplied["ctrl"] = api.BatteryDischarge
+		site, ctrl, _, other := setup(1000)
+		site.battery.Devices[0].Soc = nil
+		site.battery.Devices[4].Soc = nil
 		site.dispatchBatteries()
 
 		assert.Empty(t, ctrl.set)
+		assert.Empty(t, other.set)
 		assert.Empty(t, site.batteryDispatched)
 	})
 
@@ -431,18 +626,20 @@ func TestDispatchBatteries(t *testing.T) {
 		site.dispatchBatteries()
 
 		assert.Equal(t, []float64{0}, ctrl.set[1:])
-		assert.Empty(t, site.batteryDispatched)
+		assert.False(t, site.batteryDispatched["ctrl"])
 	})
 
-	t.Run("not stopped when a forced mode takes over", func(t *testing.T) {
+	t.Run("not stopped when leaving in a forced mode", func(t *testing.T) {
 		site, ctrl, _, _ := setup(2000)
 		site.dispatchBatteries()
+		require.Len(t, ctrl.set, 1)
 
 		site.batteryModeApplied["ctrl"] = api.BatteryCharge
+		site.battery.Devices[0].Soc = nil
 		site.dispatchBatteries()
 
 		assert.Len(t, ctrl.set, 1)
-		assert.Empty(t, site.batteryDispatched)
+		assert.False(t, site.batteryDispatched["ctrl"])
 	})
 
 	t.Run("stopped without recent consumption", func(t *testing.T) {
@@ -467,14 +664,14 @@ func TestDispatchBatteries(t *testing.T) {
 
 		ctrl.err = nil
 		site.dispatchBatteries()
-		assert.Empty(t, site.batteryDispatched)
+		assert.False(t, site.batteryDispatched["ctrl"])
 	})
 }
 
 func TestDispatchBatteryPowerProperties(t *testing.T) {
 	rnd := rand.New(rand.NewPCG(1, 2))
 	between := func(lo, hi float64) float64 { return lo + rnd.Float64()*(hi-lo) }
-	modes := []api.BatteryMode{api.BatteryNormal, api.BatteryHoldCharge, api.BatteryHoldDischarge}
+	modes := []api.BatteryMode{api.BatteryNormal, api.BatteryHoldCharge, api.BatteryHoldDischarge, api.BatteryCharge, api.BatteryDischarge}
 
 	for range 10000 {
 		bb := make([]dispatchBattery, 1+rnd.IntN(4))

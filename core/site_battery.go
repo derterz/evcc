@@ -256,8 +256,12 @@ func (site *Site) batteryCircuitManaged() bool {
 	})
 }
 
-// batteryGridChargeExempt reports whether the battery's inverter limits its own grid import
+// batteryGridChargeExempt reports whether the battery's grid import needs no circuit check:
+// its inverter limits it, or the dispatch limits its AC power to the grid headroom
 func batteryGridChargeExempt(meter api.Meter) bool {
+	if api.HasCap[api.BatteryPowerController](meter) {
+		return true
+	}
 	e, ok := api.Cap[api.BatteryGridChargeExempt](meter)
 	return ok && e.GridChargeExempt()
 }
