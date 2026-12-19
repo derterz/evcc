@@ -427,7 +427,7 @@ func (site *Site) applyBatteryDispatch(now time.Time) map[string]bool {
 		capacity, ok := measuredCapacity(m)
 		if !ok {
 			capacity = defaultCapacity
-			site.log.TRACE.Printf("battery dispatch: %s capacity unknown, assuming %.1fkWh", deviceTitleOrName(dev), capacity)
+			site.log.DEBUG.Printf("battery dispatch: %s capacity unknown, assuming %.1fkWh", deviceTitleOrName(dev), capacity)
 		}
 
 		pv := pvs[i]
@@ -458,7 +458,7 @@ func (site *Site) applyBatteryDispatch(now time.Time) map[string]bool {
 				}
 			}
 			if !limitsKnown {
-				site.log.TRACE.Printf("battery dispatch: %s power limits unknown, assuming %dW", deviceTitleOrName(dev), dispatchDefaultPower)
+				site.log.DEBUG.Printf("battery dispatch: %s power limits unknown, assuming %dW", deviceTitleOrName(dev), dispatchDefaultPower)
 			}
 
 			if ctrls[i] == nil {
@@ -472,7 +472,7 @@ func (site *Site) applyBatteryDispatch(now time.Time) map[string]bool {
 			}
 		}
 
-		site.log.TRACE.Printf("battery dispatch: %v", b)
+		site.log.DEBUG.Printf("battery dispatch: %v", b)
 
 		bb = append(bb, b)
 		idx = append(idx, i)
