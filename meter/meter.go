@@ -37,6 +37,7 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 		LimitSoc              *plugin.Config // optional
 		BatteryMode           *plugin.Config // optional
 		BatteryModes          []string       // optional, modes supported by batteryMode if it cannot report them itself
+		GridChargeExempt      bool           // optional, inverter limits its own grid import
 	}
 
 	if err := util.DecodeOther(other, &cc); err != nil {
@@ -94,6 +95,9 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.M
 		implement.May(m, implement.BatteryCapacity(capacity))
 		implement.May(m, implement.BatterySocLimiter(socLimiter))
 		implement.May(m, implement.BatteryPowerLimiter(powerLimiter))
+		if cc.GridChargeExempt {
+			implement.Has(m, implement.BatteryGridChargeExempt(func() bool { return true }))
+		}
 
 		pvPowerG, minPowerG, powerS, err := cc.batteryPowerCtx.Controller(ctx, powerLimiter)
 		if err != nil {
