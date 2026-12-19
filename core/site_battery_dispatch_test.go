@@ -253,6 +253,15 @@ func TestConsumptionPercentile(t *testing.T) {
 	low, high = site.consumptionPercentiles()
 	assert.Zero(t, low)
 	assert.Equal(t, 300.0, high)
+
+	// the latest sample beyond the percentiles acts at once
+	site = record(900, 300, 2500, 400, 350, 800, 600, 500, 700, 450, 3000, 650, 4000)
+	_, high = site.consumptionPercentiles()
+	assert.Equal(t, 4000.0, high)
+
+	site = record(900, 300, 2500, 400, 350, 800, 600, 500, 700, 450, 3000, 650, 100)
+	low, _ = site.consumptionPercentiles()
+	assert.Equal(t, 100.0, low)
 }
 
 func TestDispatchTotal(t *testing.T) {
@@ -399,6 +408,12 @@ func TestGridLimitPercentiles(t *testing.T) {
 	maxImport, maxExport := site.gridLimitPercentiles()
 	assert.Equal(t, 3000.0, maxImport)
 	assert.Equal(t, -3000.0, maxExport)
+
+	// a latest sample beyond, e.g. a phase over its current limit, acts at once
+	site.recordConsumption(now.Add(2*time.Minute), 500, 1000, 200)
+	maxImport, maxExport = site.gridLimitPercentiles()
+	assert.Equal(t, 1000.0, maxImport)
+	assert.Equal(t, 200.0, maxExport)
 }
 
 type dispatchMeter struct {

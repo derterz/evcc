@@ -297,7 +297,8 @@ func (site *Site) pruneConsumption(now time.Time) {
 	})
 }
 
-// windowPercentiles returns the low and high percentile of a sample value within the window
+// windowPercentiles returns the low and high percentile of a sample value within the window,
+// widened to the latest sample so a change beyond them acts in the next cycle
 func (site *Site) windowPercentiles(value func(consumptionSample) float64) (float64, float64) {
 	if len(site.consumptionWindow) == 0 {
 		return 0, 0
@@ -309,8 +310,9 @@ func (site *Site) windowPercentiles(value func(consumptionSample) float64) (floa
 	}
 	slices.Sort(vals)
 
+	latest := value(site.consumptionWindow[len(site.consumptionWindow)-1])
 	n := float64(len(vals) - 1)
-	return vals[int(math.Floor(dispatchPercentile*n))], vals[int(math.Ceil((1-dispatchPercentile)*n))]
+	return min(latest, vals[int(math.Floor(dispatchPercentile*n))]), max(latest, vals[int(math.Ceil((1-dispatchPercentile)*n))])
 }
 
 // consumptionPercentiles returns the low and high percentile of consumption within the window
