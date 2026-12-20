@@ -587,6 +587,126 @@ func TestBatteryModeAutomatic(t *testing.T) {
 	ctrl.Finish()
 }
 
+// TestBatteryModeAutomaticMultipleBatteries guards that every battery's suggestion counts, not the first one's,
+// and that grid charging only charges the batteries planned to charge
+func TestBatteryModeAutomaticMultipleBatteries(t *testing.T) {
+	enableAutomatic(t)
+
+	ctrl := gomock.NewController(t)
+
+	battery := func(name string) (config.Device[api.Meter], *api.MockBatteryController) {
+		batCon := batteryControllerMock(ctrl)
+		return config.NewStaticDevice(config.Named{Name: name}, api.Meter(&struct {
+			api.Meter
+			api.BatteryController
+		}{BatteryController: batCon})), batCon
+	}
+
+	first, firstCon := battery("first")
+	second, secondCon := battery("second")
+
+	site := &Site{
+		log:           util.NewLogger("foo"),
+		batteryMeters: []config.Device[api.Meter]{first, second},
+	}
+
+	suggest := func(a, b api.BatteryMode) {
+		site.setSuggestions(map[string]types.Suggestion{
+			batteryKey("first"):  {Action: a.String()},
+			batteryKey("second"): {Action: b.String()},
+		})
+	}
+
+	// the first battery idles, the second is planned to charge
+	suggest(api.BatteryHoldDischarge, api.BatteryCharge)
+	firstCon.EXPECT().SetBatteryMode(api.BatteryHoldDischarge)
+	secondCon.EXPECT().SetBatteryMode(api.BatteryCharge)
+	site.updateBatteryMode(false, false, api.Rate{})
+	assert.Equal(t, api.BatteryCharge, site.GetBatteryMode())
+
+	// the first joins once it is planned to charge too
+	suggest(api.BatteryCharge, api.BatteryCharge)
+	firstCon.EXPECT().SetBatteryMode(api.BatteryCharge)
+	site.updateBatteryMode(false, false, api.Rate{})
+
+	// normal wins over hold
+	suggest(api.BatteryHoldDischarge, api.BatteryNormal)
+	firstCon.EXPECT().SetBatteryMode(api.BatteryNormal)
+	secondCon.EXPECT().SetBatteryMode(api.BatteryNormal)
+	site.updateBatteryMode(false, false, api.Rate{})
+	assert.Equal(t, api.BatteryNormal, site.GetBatteryMode())
+
+	// both idle
+	suggest(api.BatteryHoldDischarge, api.BatteryHoldDischarge)
+	firstCon.EXPECT().SetBatteryMode(api.BatteryHoldDischarge)
+	secondCon.EXPECT().SetBatteryMode(api.BatteryHoldDischarge)
+	site.updateBatteryMode(false, false, api.Rate{})
+	assert.Equal(t, api.BatteryHoldDischarge, site.GetBatteryMode())
+
+	ctrl.Finish()
+}
+
+// TestBatteryModeAutomaticExternalCharge guards that an external charge request charges all batteries
+func TestBatteryModeAutomaticExternalCharge(t *testing.T) {
+	enableAutomatic(t)
+
+	ctrl := gomock.NewController(t)
+
+	battery := func(name string) (config.Device[api.Meter], *api.MockBatteryController) {
+		batCon := batteryControllerMock(ctrl)
+		return config.NewStaticDevice(config.Named{Name: name}, api.Meter(&struct {
+			api.Meter
+			api.BatteryController
+		}{BatteryController: batCon})), batCon
+	}
+
+	first, firstCon := battery("first")
+	second, secondCon := battery("second")
+
+	site := &Site{
+		log:                      util.NewLogger("foo"),
+		batteryMeters:            []config.Device[api.Meter]{first, second},
+		batteryModeExternal:      api.BatteryCharge,
+		batteryModeExternalTimer: time.Now(),
+	}
+	site.setSuggestions(map[string]types.Suggestion{
+		batteryKey("first"):  {Action: api.BatteryHoldDischarge.String()},
+		batteryKey("second"): {Action: api.BatteryCharge.String()},
+	})
+
+	firstCon.EXPECT().SetBatteryMode(api.BatteryCharge)
+	secondCon.EXPECT().SetBatteryMode(api.BatteryCharge)
+	site.updateBatteryMode(false, false, api.Rate{})
+
+	ctrl.Finish()
+}
+
+func TestCombineBatteryModes(t *testing.T) {
+	const (
+		normal        = api.BatteryNormal
+		holdDischarge = api.BatteryHoldDischarge
+		holdCharge    = api.BatteryHoldCharge
+		charge        = api.BatteryCharge
+		discharge     = api.BatteryDischarge
+	)
+
+	for _, tc := range []struct {
+		modes []api.BatteryMode
+		res   api.BatteryMode
+	}{
+		{nil, api.BatteryUnknown},
+		{[]api.BatteryMode{holdDischarge}, holdDischarge},
+		{[]api.BatteryMode{holdDischarge, holdDischarge}, holdDischarge},
+		{[]api.BatteryMode{holdDischarge, normal}, normal},
+		{[]api.BatteryMode{holdDischarge, holdCharge}, normal},
+		{[]api.BatteryMode{holdDischarge, charge}, charge},
+		{[]api.BatteryMode{normal, discharge}, discharge},
+		{[]api.BatteryMode{charge, discharge}, normal},
+	} {
+		assert.Equal(t, tc.res, combineBatteryModes(tc.modes), "%v", tc.modes)
+	}
+}
+
 // TestBatteryModeUnmodelledCharging guards that an uncontrolled loadpoint on the smart cost
 // limit holds the battery but does not block a grid charge suggestion (#35337)
 func TestBatteryModeUnmodelledCharging(t *testing.T) {
