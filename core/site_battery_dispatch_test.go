@@ -245,9 +245,14 @@ func TestConsumptionPercentile(t *testing.T) {
 	site = record(900, 300, 2500, 400, 350, 800, 600, 500, 700, 450, 3000, 650)
 	assert.Len(t, site.consumptionWindow, 11)
 
-	low, high = site.consumptionPercentiles()
+	low, high = site.windowPercentiles(func(s consumptionSample) float64 { return s.power })
 	assert.Equal(t, 350.0, low)
 	assert.Equal(t, 2500.0, high)
+
+	// at most the max lag from the latest 650W
+	low, high = site.consumptionPercentiles()
+	assert.Equal(t, 350.0, low)
+	assert.Equal(t, 650.0+dispatchMaxLag, high)
 
 	site = record(0, 0, 0, 200, 300)
 	low, high = site.consumptionPercentiles()
@@ -256,12 +261,14 @@ func TestConsumptionPercentile(t *testing.T) {
 
 	// the latest sample beyond the percentiles acts at once
 	site = record(900, 300, 2500, 400, 350, 800, 600, 500, 700, 450, 3000, 650, 4000)
-	_, high = site.consumptionPercentiles()
+	low, high = site.consumptionPercentiles()
 	assert.Equal(t, 4000.0, high)
+	assert.Equal(t, 4000.0-dispatchMaxLag, low, "low follows a load increase")
 
 	site = record(900, 300, 2500, 400, 350, 800, 600, 500, 700, 450, 3000, 650, 100)
-	low, _ = site.consumptionPercentiles()
+	low, high = site.consumptionPercentiles()
 	assert.Equal(t, 100.0, low)
+	assert.Equal(t, 100.0+dispatchMaxLag, high, "high follows a load drop")
 }
 
 func TestDispatchTotal(t *testing.T) {
@@ -540,8 +547,9 @@ func TestDispatchBatteries(t *testing.T) {
 	})
 
 	t.Run("fluctuating consumption: own pv only", func(t *testing.T) {
-		site, ctrl, _, _ := setup(300)
-		site.recordConsumption(time.Now(), 1800, inf, -inf)
+		// consumption 800..1200W around the 1000W pv
+		site, ctrl, _, _ := setup(1200)
+		site.recordConsumption(time.Now(), 800, inf, -inf)
 		site.dispatchBatteries()
 
 		if assert.Len(t, ctrl.set, 1) {

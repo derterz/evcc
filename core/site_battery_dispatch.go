@@ -19,6 +19,8 @@ const (
 	dispatchWindow = 10 * time.Minute
 	// dispatchPercentile of consumption within the window, low and high, so short peaks neither cause export nor import
 	dispatchPercentile = 0.1
+	// dispatchMaxLag in W is how far the low and high consumption may stay from the latest, so load changes are followed quickly
+	dispatchMaxLag = 500
 	// dispatchBalanceSpread is the scaled soc difference at which balancing reaches full effect
 	dispatchBalanceSpread = 0.1
 	// dispatchDefaultPower is the inverter charge and discharge limit in W assumed if unknown
@@ -315,9 +317,15 @@ func (site *Site) windowPercentiles(value func(consumptionSample) float64) (floa
 	return min(latest, vals[int(math.Floor(dispatchPercentile*n))]), max(latest, vals[int(math.Ceil((1-dispatchPercentile)*n))])
 }
 
-// consumptionPercentiles returns the low and high percentile of consumption within the window
+// consumptionPercentiles returns the low and high percentile of consumption within the window,
+// at most dispatchMaxLag from the latest consumption
 func (site *Site) consumptionPercentiles() (float64, float64) {
-	return site.windowPercentiles(func(s consumptionSample) float64 { return s.power })
+	low, high := site.windowPercentiles(func(s consumptionSample) float64 { return s.power })
+	if n := len(site.consumptionWindow); n > 0 {
+		latest := site.consumptionWindow[n-1].power
+		low, high = max(low, latest-dispatchMaxLag), min(high, latest+dispatchMaxLag)
+	}
+	return low, high
 }
 
 // gridLimitPercentiles returns the grid power range possible within the window, the narrow end of the percentiles
