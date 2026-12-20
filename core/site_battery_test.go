@@ -862,7 +862,9 @@ func TestBatteryGridChargeDispatched(t *testing.T) {
 	}
 
 	assert.False(t, site.batteryCircuitManaged())
-	assert.Zero(t, site.batteryMaxChargePower())
+	power, err := site.batteryGridChargePower()
+	assert.NoError(t, err)
+	assert.Zero(t, power)
 
 	batCon.EXPECT().SetBatteryMode(api.BatteryCharge).Times(1)
 	assert.False(t, site.updateBatteryMode(true, false, api.Rate{}), "loadpoints keep their headroom")
