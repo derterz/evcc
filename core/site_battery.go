@@ -249,9 +249,9 @@ func combineBatteryModes(modes []api.BatteryMode) api.BatteryMode {
 	return modes[0]
 }
 
-// batteryChargeSuggested reports whether the optimizer plans the battery to grid charge,
+// batteryForcedSuggested reports whether the optimizer plans the battery for the forced mode,
 // ok is false without an automatic suggestion for it, e.g. while an external mode is requested
-func (site *Site) batteryChargeSuggested(dev config.Device[api.Meter]) (charge, ok bool) {
+func (site *Site) batteryForcedSuggested(dev config.Device[api.Meter], forced api.BatteryMode) (planned, ok bool) {
 	site.RLock()
 	external := site.batteryModeExternal != api.BatteryUnknown
 	site.RUnlock()
@@ -265,7 +265,7 @@ func (site *Site) batteryChargeSuggested(dev config.Device[api.Meter]) (charge, 
 		return false, false
 	}
 
-	return s.Action == api.BatteryCharge.String(), true
+	return s.Action == forced.String(), true
 }
 
 // batteryChargeExceedsCircuit reports whether grid charging exceeds the root circuit's limits: starting needs
@@ -449,12 +449,18 @@ func (site *Site) applyBatteryMode(mode api.BatteryMode) error {
 		// per-device mode so one battery reaching its soc bound does not affect the others
 		deviceMode := mode
 
-		// don't let batteries the optimizer did not plan to charge discharge into the charging ones
-		if fromToCharge {
-			if charge, ok := site.batteryChargeSuggested(dev); ok {
-				deviceMode = api.BatteryHoldDischarge
-				if charge {
-					deviceMode = api.BatteryCharge
+		// batteries the optimizer did not plan for grid charge or discharge are held against
+		// exchanging energy with the forced ones: no discharging into charging, no charging from discharging
+		if fromToCharge || fromToDischarge {
+			forced, hold := api.BatteryCharge, api.BatteryHoldDischarge
+			if fromToDischarge {
+				forced, hold = api.BatteryDischarge, api.BatteryHoldCharge
+			}
+
+			if planned, ok := site.batteryForcedSuggested(dev, forced); ok {
+				deviceMode = hold
+				if planned {
+					deviceMode = forced
 				}
 			}
 		}

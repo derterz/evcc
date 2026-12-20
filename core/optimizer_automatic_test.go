@@ -588,14 +588,15 @@ func TestBatteryModeAutomatic(t *testing.T) {
 }
 
 // TestBatteryModeAutomaticMultipleBatteries guards that every battery's suggestion counts, not the first one's,
-// and that grid charging only charges the batteries planned to charge
+// and that grid charging or discharging only forces the batteries planned for it
 func TestBatteryModeAutomaticMultipleBatteries(t *testing.T) {
 	enableAutomatic(t)
 
 	ctrl := gomock.NewController(t)
 
 	battery := func(name string) (config.Device[api.Meter], *api.MockBatteryController) {
-		batCon := batteryControllerMock(ctrl)
+		batCon := api.NewMockBatteryController(ctrl)
+		batCon.EXPECT().BatteryModes().Return([]api.BatteryMode{api.BatteryNormal, api.BatteryHoldDischarge, api.BatteryHoldCharge, api.BatteryCharge, api.BatteryDischarge}).AnyTimes()
 		return config.NewStaticDevice(config.Named{Name: name}, api.Meter(&struct {
 			api.Meter
 			api.BatteryController
@@ -642,6 +643,18 @@ func TestBatteryModeAutomaticMultipleBatteries(t *testing.T) {
 	secondCon.EXPECT().SetBatteryMode(api.BatteryHoldDischarge)
 	site.updateBatteryMode(false, false, api.Rate{})
 	assert.Equal(t, api.BatteryHoldDischarge, site.GetBatteryMode())
+
+	// the second is planned to discharge to the grid, the first is held against charging from it
+	suggest(api.BatteryNormal, api.BatteryDischarge)
+	firstCon.EXPECT().SetBatteryMode(api.BatteryHoldCharge)
+	secondCon.EXPECT().SetBatteryMode(api.BatteryDischarge)
+	site.updateBatteryMode(false, false, api.Rate{})
+	assert.Equal(t, api.BatteryDischarge, site.GetBatteryMode())
+
+	// the first joins once it is planned to discharge too
+	suggest(api.BatteryDischarge, api.BatteryDischarge)
+	firstCon.EXPECT().SetBatteryMode(api.BatteryDischarge)
+	site.updateBatteryMode(false, false, api.Rate{})
 
 	ctrl.Finish()
 }
