@@ -36,7 +36,7 @@ type dispatchBattery struct {
 	scaledSoc      float64 // 0 at min soc, 1 at max soc
 	usableCapacity float64 // kWh between min and max soc
 	pv             float64 // own pv passing through the AC side
-	targetCharge   float64 // charge below min soc, negative = discharge above max soc, exchanged with the grid instead of the other batteries
+	targetCharge   float64 // charge below min soc, negative = discharge above max soc, from or to the other batteries first, then the grid
 	minAC          float64
 	maxAC          float64
 	minPower       float64 // the inverter stops below
@@ -346,13 +346,13 @@ func (site *Site) gridLimitPercentiles() (float64, float64) {
 
 // dispatchTotal returns the AC power the batteries cover together for the low and high consumption.
 // Forced charge or discharge aims for the max grid import or export, the grid covers the consumption.
-// Otherwise their target charge is exchanged with the grid. Beyond their preferred power they only discharge
-// if even the low consumption is a deficit and only charge if even the high consumption is a surplus.
+// Otherwise, beyond their preferred power they only discharge if even the low consumption is a deficit
+// and only charge if even the high consumption is a surplus. A target charge or discharge is thereby
+// exchanged with the other batteries first, then with the grid.
 func dispatchTotal(bb []dispatchBattery, direction api.BatteryMode, low, high, maxImport, maxExport float64) float64 {
-	var preferred, targetCharge, minAC, maxAC float64
+	var preferred, minAC, maxAC float64
 	for _, b := range bb {
 		preferred += b.preferred()
-		targetCharge += b.targetCharge
 		minAC += b.minAC
 		maxAC += b.maxAC
 	}
@@ -362,10 +362,10 @@ func dispatchTotal(bb []dispatchBattery, direction api.BatteryMode, low, high, m
 		return max(minAC, min(maxAC, high-maxImport))
 	case direction == api.BatteryDischarge:
 		return max(minAC, min(maxAC, low-maxExport))
-	case low-targetCharge > preferred:
-		return low - targetCharge
-	case high-targetCharge < preferred:
-		return high - targetCharge
+	case low > preferred:
+		return low
+	case high < preferred:
+		return high
 	default:
 		return preferred
 	}

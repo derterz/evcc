@@ -301,10 +301,19 @@ func TestDispatchTotal(t *testing.T) {
 	assert.Equal(t, 600.0, normal(300, 600), "surplus: high consumption")
 	assert.Equal(t, 1000.0, normal(300, 1800), "fluctuating: preferred")
 
-	// below min soc charging 850W of the 200W pv and 1500W AC charge, preferred -650W
+	// below min soc charging 850W of the 200W pv and 1500W AC charge, preferred -650W, preferred 150W together
 	bb[0] = newDispatchBattery(testLog, measurement(5, 10, 100, 5), api.BatteryNormal, 5, -1500, 800, math.Inf(-1), 800, 200)
-	assert.Equal(t, 650.0, normal(1500, 2500), "target charge not covered by the others")
-	assert.Equal(t, -250.0, normal(300, 600), "target charge with surplus")
+	assert.Equal(t, 1500.0, normal(1500, 2500), "deficit: the other covers the target charge too")
+	assert.Equal(t, []float64{-650, 2150}, dispatchBatteryPower(bb, 1500))
+	assert.Equal(t, 100.0, normal(0, 100), "surplus: high consumption")
+
+	// above max soc discharging 250W next to its 300W pv, preferred 550W, into a battery that can take it
+	full := []dispatchBattery{
+		newDispatchBattery(testLog, measurement(95, 10, 90, 5), api.BatteryNormal, 5, -1500, 800, math.Inf(-1), 800, 300),
+		newDispatchBattery(testLog, measurement(50, 10, 100, 5), api.BatteryNormal, 5, -1500, 800, math.Inf(-1), 800, 0),
+	}
+	assert.Equal(t, 300.0, dispatchTotal(full, api.BatteryNormal, 100, 300, 1000, -1000), "surplus: target discharge to the other")
+	assert.Equal(t, []float64{550, -250}, dispatchBatteryPower(full, 300))
 }
 
 func TestDispatchTotalForced(t *testing.T) {
