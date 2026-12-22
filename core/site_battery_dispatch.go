@@ -42,9 +42,11 @@ type dispatchBattery struct {
 	minPower       float64 // the inverter stops below
 }
 
-// newDispatchBattery prepares a battery with soc for the dispatch.
-// maxCharge is the AC charge limit, 0 if the battery charges from its own pv only.
-func newDispatchBattery(log *util.Logger, m types.Measurement, mode api.BatteryMode, capacity, maxCharge, maxDischarge, pv float64) dispatchBattery {
+// newDispatchBattery prepares a battery with soc for the dispatch. Powers in W, positive = discharge:
+// minAC..maxAC is the inverter's AC range including the own pv, minAC 0 if the battery charges from its own pv only,
+// minDC..maxDC the battery's range, minDC -Inf if unknown. Beyond the battery's range the own pv passes to the AC side.
+// The soc limits charge at the AC charge limit and discharge at the battery discharge limit.
+func newDispatchBattery(log *util.Logger, m types.Measurement, mode api.BatteryMode, capacity, minAC, maxAC, minDC, maxDC, pv float64) dispatchBattery {
 	b := dispatchBattery{name: measurementName(m), mode: mode, pv: pv}
 
 	soc, minSoc, maxSoc := *m.Soc, 0.0, 100.0
@@ -61,26 +63,30 @@ func newDispatchBattery(log *util.Logger, m types.Measurement, mode api.BatteryM
 	var charge, discharge float64
 	switch {
 	case soc <= 0:
-		charge = maxCharge
+		charge = -minAC
 	case soc < minSoc:
-		charge = maxCharge * (minSoc - soc) / minSoc
+		charge = -minAC * (minSoc - soc) / minSoc
 	}
 	switch {
 	case soc >= 100:
-		discharge = maxDischarge
+		discharge = maxDC
 	case soc > maxSoc:
-		discharge = maxDischarge * (soc - maxSoc) / (100 - maxSoc)
+		discharge = maxDC * (soc - maxSoc) / (100 - maxSoc)
 	}
 	b.targetCharge = charge - discharge
 	target := pv - b.targetCharge
 
-	b.minAC, b.maxAC = -maxCharge, maxDischarge
+	// the battery's discharge on top of the own pv, within the AC limit
+	output := min(maxAC, pv+maxDC)
+
+	b.minAC, b.maxAC = minAC, output
 	if mode == api.BatteryHoldDischarge || b.scaledSoc <= 0 {
-		b.maxAC = min(maxDischarge, target)
+		b.maxAC = min(output, target)
 	}
 	if mode == api.BatteryHoldCharge || b.scaledSoc >= 1 {
-		b.minAC = max(-maxCharge, min(b.maxAC, target))
+		b.minAC = max(minAC, min(b.maxAC, target))
 	}
+	b.minAC = max(b.minAC, min(b.maxAC, pv+minDC))
 
 	// forced modes prefer their AC limit, the grid headroom may only reduce it down to 0. The own pv is ignored:
 	// the limits mix AC and battery power, separate limits would tell how much pv the battery can take beyond the AC charge.
@@ -94,7 +100,7 @@ func newDispatchBattery(log *util.Logger, m types.Measurement, mode api.BatteryM
 	}
 
 	// only what is reachable within the limits, beyond the pv the battery passes anyway
-	b.targetCharge = max(-maxCharge, min(maxDischarge, pv)) - b.preferred()
+	b.targetCharge = max(minAC, min(output, pv)) - b.preferred()
 
 	return b
 }
@@ -103,7 +109,7 @@ func newDispatchBattery(log *util.Logger, m types.Measurement, mode api.BatteryM
 func pinnedDispatchBattery(log *util.Logger, m types.Measurement, mode api.BatteryMode, capacity, pv, ac float64) dispatchBattery {
 	b := dispatchBattery{name: measurementName(m), mode: mode, pv: pv}
 	if hasSoc(m) {
-		b = newDispatchBattery(log, m, mode, capacity, 0, 0, pv)
+		b = newDispatchBattery(log, m, mode, capacity, 0, 0, math.Inf(-1), 0, pv)
 	}
 	b.minAC, b.maxAC, b.targetCharge = ac, ac, 0
 	return b
@@ -575,12 +581,20 @@ func (site *Site) applyBatteryDispatch(now time.Time) map[string]bool {
 				site.log.DEBUG.Printf("battery dispatch: %s power limits unknown, assuming %dW", deviceTitleOrName(dev), dispatchDefaultPower)
 			}
 
+			// NOTE: the configured charge and discharge limits don't tell AC and battery (DC) power apart.
+			// Assumed: a controlled battery's limits are AC limits, its battery discharges at the AC discharge
+			// limit and stores any amount of its own pv. An uncontrolled hybrid charges from its own pv only,
+			// its AC limit is the discharge limit and its battery stores up to the larger of both limits.
+			// Done properly this needs four configured values: AC min and max, battery (DC) min and max power.
+			minAC, maxAC, minDC, maxDC := -maxCharge, maxDischarge, math.Inf(-1), maxDischarge
 			if ctrls[i] == nil {
-				// uncontrolled batteries charge from their own pv only, the discharge limit caps the inverter's AC output including that pv
-				maxCharge = 0
+				minAC = 0
+				if limitsKnown {
+					minDC = -max(maxCharge, maxDischarge)
+				}
 			}
 
-			b = newDispatchBattery(site.log, m, directedMode(mode, direction), capacity, maxCharge, maxDischarge, pv)
+			b = newDispatchBattery(site.log, m, directedMode(mode, direction), capacity, minAC, maxAC, minDC, maxDC, pv)
 			if ctrls[i] != nil {
 				b.minPower = ctrls[i].MinBatteryPower()
 			}
