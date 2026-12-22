@@ -45,7 +45,7 @@ type dispatchBattery struct {
 // newDispatchBattery prepares a battery with soc for the dispatch. Powers in W, positive = discharge:
 // minAC..maxAC is the inverter's AC range including the own pv, minAC 0 if the battery charges from its own pv only,
 // minDC..maxDC the battery's range, minDC -Inf if unknown. Beyond the battery's range the own pv passes to the AC side.
-// The soc limits charge at the AC charge limit and discharge at the battery discharge limit.
+// Beyond the soc limits the battery charges or discharges at the most both ranges allow.
 func newDispatchBattery(log *util.Logger, m types.Measurement, mode api.BatteryMode, capacity, minAC, maxAC, minDC, maxDC, pv float64) dispatchBattery {
 	b := dispatchBattery{name: measurementName(m), mode: mode, pv: pv}
 
@@ -60,18 +60,21 @@ func newDispatchBattery(log *util.Logger, m types.Measurement, mode api.BatteryM
 	b.usableCapacity = capacity * (maxSoc - minSoc) / 100
 
 	// below min soc charging protects the battery, above max soc discharging keeps a curtailing battery's pv reading right
+	maxBatteryCharge := min(-minDC, pv-minAC)
+	maxBatteryDischarge := max(0, min(maxDC, maxAC-pv))
+
 	var charge, discharge float64
 	switch {
 	case soc <= 0:
-		charge = -minAC
+		charge = maxBatteryCharge
 	case soc < minSoc:
-		charge = -minAC * (minSoc - soc) / minSoc
+		charge = maxBatteryCharge * (minSoc - soc) / minSoc
 	}
 	switch {
 	case soc >= 100:
-		discharge = maxDC
+		discharge = maxBatteryDischarge
 	case soc > maxSoc:
-		discharge = maxDC * (soc - maxSoc) / (100 - maxSoc)
+		discharge = maxBatteryDischarge * (soc - maxSoc) / (100 - maxSoc)
 	}
 	b.targetCharge = charge - discharge
 	target := pv - b.targetCharge
