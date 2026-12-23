@@ -63,17 +63,20 @@ func newDispatchBattery(log *util.Logger, m types.Measurement, mode api.BatteryM
 	maxBatteryCharge := min(-minDC, pv-minAC)
 	maxBatteryDischarge := max(0, min(maxDC, maxAC-pv))
 
+	// full rate at 0 or 100%, a min soc of 0 or max soc of 100% disables the protection
 	var charge, discharge float64
 	switch {
+	case soc >= minSoc:
 	case soc <= 0:
 		charge = maxBatteryCharge
-	case soc < minSoc:
+	default: // 0 < soc < minSoc
 		charge = maxBatteryCharge * (minSoc - soc) / minSoc
 	}
 	switch {
+	case soc <= maxSoc:
 	case soc >= 100:
 		discharge = maxBatteryDischarge
-	case soc > maxSoc:
+	default: // maxSoc < soc < 100
 		discharge = maxBatteryDischarge * (soc - maxSoc) / (100 - maxSoc)
 	}
 	b.targetCharge = charge - discharge
