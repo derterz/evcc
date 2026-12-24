@@ -46,7 +46,8 @@ type dispatchBattery struct {
 // minAC..maxAC is the inverter's AC range including the own pv, minAC 0 if the battery charges from its own pv only,
 // minDC..maxDC the battery's range, minDC -Inf if unknown. Beyond the battery's range the own pv passes to the AC side.
 // Beyond the soc limits the battery charges or discharges at the most both ranges allow.
-func newDispatchBattery(log *util.Logger, m types.Measurement, mode api.BatteryMode, capacity, minAC, maxAC, minDC, maxDC, pv float64) dispatchBattery {
+// Only if controlled, evcc sets its power, this bounds its range, otherwise it is a preference.
+func newDispatchBattery(log *util.Logger, m types.Measurement, mode api.BatteryMode, controlled bool, capacity, minAC, maxAC, minDC, maxDC, pv float64) dispatchBattery {
 	b := dispatchBattery{name: measurementName(m), mode: mode, pv: pv}
 
 	soc, minSoc, maxSoc := *m.Soc, 0.0, 100.0
@@ -80,7 +81,12 @@ func newDispatchBattery(log *util.Logger, m types.Measurement, mode api.BatteryM
 		discharge = maxBatteryDischarge * (soc - maxSoc) / (100 - maxSoc)
 	}
 	b.targetCharge = charge - discharge
-	target := pv - b.targetCharge
+
+	// only a set point makes a battery charge or discharge beyond its soc limits, otherwise it's a preference
+	target := pv
+	if controlled {
+		target -= b.targetCharge
+	}
 
 	// the battery's discharge on top of the own pv, within the AC limit
 	output := min(maxAC, pv+maxDC)
@@ -115,7 +121,7 @@ func newDispatchBattery(log *util.Logger, m types.Measurement, mode api.BatteryM
 func pinnedDispatchBattery(log *util.Logger, m types.Measurement, mode api.BatteryMode, capacity, pv, ac float64) dispatchBattery {
 	b := dispatchBattery{name: measurementName(m), mode: mode, pv: pv}
 	if hasSoc(m) {
-		b = newDispatchBattery(log, m, mode, capacity, 0, 0, math.Inf(-1), 0, pv)
+		b = newDispatchBattery(log, m, mode, false, capacity, 0, 0, math.Inf(-1), 0, pv)
 	}
 	b.minAC, b.maxAC, b.targetCharge = ac, ac, 0
 	return b
@@ -600,7 +606,7 @@ func (site *Site) applyBatteryDispatch(now time.Time) map[string]bool {
 				}
 			}
 
-			b = newDispatchBattery(site.log, m, directedMode(mode, direction), capacity, minAC, maxAC, minDC, maxDC, pv)
+			b = newDispatchBattery(site.log, m, directedMode(mode, direction), ctrls[i] != nil, capacity, minAC, maxAC, minDC, maxDC, pv)
 			if ctrls[i] != nil {
 				b.minPower = ctrls[i].MinBatteryPower()
 			}

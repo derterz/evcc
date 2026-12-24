@@ -33,13 +33,13 @@ func TestDispatchBatteryPower(t *testing.T) {
 
 	// the uncontrolled battery charges from its own pv only
 	uncontrolled := func(soc, pv float64) dispatchBattery {
-		return newDispatchBattery(testLog, measurement(soc, 10, 100, 10), normal, 10, 0, 5000, math.Inf(-1), 5000, pv)
+		return newDispatchBattery(testLog, measurement(soc, 10, 100, 10), normal, false, 10, 0, 5000, math.Inf(-1), 5000, pv)
 	}
 	controlled := func(soc, pv float64, mode api.BatteryMode) dispatchBattery {
-		return newDispatchBattery(testLog, measurement(soc, 10, 100, 5), mode, 5, -1500, 800, math.Inf(-1), 800, pv)
+		return newDispatchBattery(testLog, measurement(soc, 10, 100, 5), mode, true, 5, -1500, 800, math.Inf(-1), 800, pv)
 	}
 	controlledMaxSoc90 := func(soc, pv float64) dispatchBattery {
-		return newDispatchBattery(testLog, measurement(soc, 10, 90, 5), normal, 5, -1500, 800, math.Inf(-1), 800, pv)
+		return newDispatchBattery(testLog, measurement(soc, 10, 90, 5), normal, true, 5, -1500, 800, math.Inf(-1), 800, pv)
 	}
 	withMinPower := func(b dispatchBattery, p float64) dispatchBattery {
 		b.minPower = p
@@ -63,7 +63,7 @@ func TestDispatchBatteryPower(t *testing.T) {
 		{"controlled emptier: charges more", uncontrolled(64, 1500), []dispatchBattery{controlled(46, 0, normal)}, 300, []float64{-900}},
 		{
 			"uncontrolled output limited: controlled takes the rest",
-			newDispatchBattery(testLog, measurement(55, 10, 100, 10), normal, 10, 0, 500, math.Inf(-1), 500, 0),
+			newDispatchBattery(testLog, measurement(55, 10, 100, 10), normal, false, 10, 0, 500, math.Inf(-1), 500, 0),
 			[]dispatchBattery{controlled(55, 0, normal)}, 900, []float64{400},
 		},
 		{"uncontrolled empty: controlled covers the consumption", uncontrolled(10, 0), []dispatchBattery{controlled(65, 0, normal)}, 900, []float64{800}},
@@ -71,18 +71,18 @@ func TestDispatchBatteryPower(t *testing.T) {
 		// at 100% above its max soc the uncontrolled battery is expected to discharge at max power
 		{
 			"uncontrolled at 100% above max soc: controlled charges at max power",
-			newDispatchBattery(testLog, measurement(100, 10, 90, 10), normal, 10, 0, 5000, math.Inf(-1), 5000, 1500),
+			newDispatchBattery(testLog, measurement(100, 10, 90, 10), normal, false, 10, 0, 5000, math.Inf(-1), 5000, 1500),
 			[]dispatchBattery{controlled(50, 0, normal)}, 300, []float64{-1500},
 		},
 		{"uncontrolled at 100% with max soc 100%: own pv passes", uncontrolled(100, 1500), []dispatchBattery{controlled(50, 0, normal)}, 300, []float64{-1200}},
 		{
 			"uncontrolled in holdcharge: controlled takes the surplus",
-			newDispatchBattery(testLog, measurement(50, 10, 100, 10), api.BatteryHoldCharge, 10, 0, 7000, math.Inf(-1), 7000, 2000),
+			newDispatchBattery(testLog, measurement(50, 10, 100, 10), api.BatteryHoldCharge, false, 10, 0, 7000, math.Inf(-1), 7000, 2000),
 			[]dispatchBattery{controlled(50, 0, normal)}, 500, []float64{-1500},
 		},
 		{
 			"uncontrolled charge limit: pv beyond goes to the controlled battery",
-			newDispatchBattery(testLog, measurement(55, 10, 100, 10), normal, 10, 0, 5000, -500, 5000, 1500),
+			newDispatchBattery(testLog, measurement(55, 10, 100, 10), normal, false, 10, 0, 5000, -500, 5000, 1500),
 			[]dispatchBattery{controlled(55, 0, normal)}, 400, []float64{-600},
 		},
 		{"uncontrolled nearly full: controlled charges at max power", uncontrolled(95, 3500), []dispatchBattery{controlled(50, 0, normal)}, 500, []float64{-1500}},
@@ -95,14 +95,14 @@ func TestDispatchBatteryPower(t *testing.T) {
 		{"unknown mode treated as normal", uncontrolled(55, 0), []dispatchBattery{controlled(55, 0, api.BatteryUnknown)}, 900, []float64{300}},
 		{
 			"assumed capacity: equal weights",
-			newDispatchBattery(testLog, measurement(55, 10, 100, 0), normal, 5, 0, 5000, math.Inf(-1), 5000, 0),
+			newDispatchBattery(testLog, measurement(55, 10, 100, 0), normal, false, 5, 0, 5000, math.Inf(-1), 5000, 0),
 			[]dispatchBattery{controlled(55, 0, normal)}, 900, []float64{450},
 		},
 		{
 			// 55% of 10..100 and 60% of 20..100 are both 0.5, usable capacities 9 and 4 kWh
 			"usable capacity respects different limits",
 			uncontrolled(55, 0),
-			[]dispatchBattery{newDispatchBattery(testLog, measurement(60, 20, 100, 5), normal, 5, -1500, 800, math.Inf(-1), 800, 0)}, 900, []float64{276.9},
+			[]dispatchBattery{newDispatchBattery(testLog, measurement(60, 20, 100, 5), normal, true, 5, -1500, 800, math.Inf(-1), 800, 0)}, 900, []float64{276.9},
 		},
 		{"at max soc: own pv passed through", uncontrolled(90, 0), []dispatchBattery{controlledMaxSoc90(90, 300)}, 200, []float64{300}},
 		// 300 pv + half of the 500W discharge the AC limit leaves
@@ -110,9 +110,21 @@ func TestDispatchBatteryPower(t *testing.T) {
 		{"full: discharged at max power even if exported", uncontrolled(100, 2000), []dispatchBattery{controlledMaxSoc90(100, 0)}, 1100, []float64{800}},
 		{"full with max soc 100%: not discharged", uncontrolled(100, 2000), []dispatchBattery{controlled(100, 0, normal)}, 1100, []float64{0}},
 		{
+			// its preferred discharge goes into the controlled battery, regulating to zero grid it covers that charge
+			"uncontrolled above max soc: discharges into the controlled battery",
+			newDispatchBattery(testLog, measurement(100, 10, 90, 12), normal, false, 12, 0, 5500, math.Inf(-1), 5500, 0),
+			[]dispatchBattery{controlled(55, 0, normal)}, 900, []float64{-1500, 2400},
+		},
+		{
+			// evcc cannot override the hold, the controlled battery covers what it can
+			"uncontrolled above max soc in holddischarge: not counted as discharging",
+			newDispatchBattery(testLog, measurement(100, 10, 90, 12), api.BatteryHoldDischarge, false, 12, 0, 5500, math.Inf(-1), 5500, 0),
+			[]dispatchBattery{controlled(55, 0, normal)}, 900, []float64{800},
+		},
+		{
 			"full in holddischarge: discharged at max power",
 			uncontrolled(100, 0),
-			[]dispatchBattery{newDispatchBattery(testLog, measurement(100, 10, 90, 5), api.BatteryHoldDischarge, 5, -1500, 800, math.Inf(-1), 800, 300)}, 300, []float64{800},
+			[]dispatchBattery{newDispatchBattery(testLog, measurement(100, 10, 90, 5), api.BatteryHoldDischarge, true, 5, -1500, 800, math.Inf(-1), 800, 300)}, 300, []float64{800},
 		},
 		{"full with max soc 100% in holddischarge: own pv only", uncontrolled(100, 0), []dispatchBattery{controlled(100, 300, api.BatteryHoldDischarge)}, 300, []float64{300}},
 		{"below min power: stopped", uncontrolled(55, 0), []dispatchBattery{withMinPower(controlled(55, 0, normal), 100)}, 200, []float64{0}},
@@ -165,7 +177,7 @@ func TestDispatchBatteryPower(t *testing.T) {
 
 func TestNewDispatchBattery(t *testing.T) {
 	controlled := func(soc, pv float64, mode api.BatteryMode) dispatchBattery {
-		return newDispatchBattery(testLog, measurement(soc, 10, 90, 5), mode, 5, -1500, 800, math.Inf(-1), 800, pv)
+		return newDispatchBattery(testLog, measurement(soc, 10, 90, 5), mode, true, 5, -1500, 800, math.Inf(-1), 800, pv)
 	}
 
 	for _, tc := range []struct {
@@ -190,20 +202,23 @@ func TestNewDispatchBattery(t *testing.T) {
 		{"discharge at max discharge, pv ignored", controlled(50, 200, api.BatteryDischarge), 0.5, 0, 800, 800, -600},
 		{"discharge with pv beyond max discharge", controlled(50, 1000, api.BatteryDischarge), 0.5, 0, 800, 800, 0},
 		{"discharge above max soc", controlled(95, 300, api.BatteryDischarge), 1.0625, 550, 800, 800, -500},
-		{"at 0% with min soc 0%: not charged", newDispatchBattery(testLog, measurement(0, 0, 80, 5), api.BatteryNormal, 5, -1500, 800, math.Inf(-1), 800, 200), 0, -1500, 200, 200, 0},
-		{"at 100% with max soc 100%: not discharged", newDispatchBattery(testLog, measurement(100, 20, 100, 5), api.BatteryNormal, 5, -1500, 800, math.Inf(-1), 800, 300), 1, 300, 800, 300, 0},
-		{"max soc above 100%: not discharged", newDispatchBattery(testLog, measurement(100, 20, 120, 4), api.BatteryNormal, 4, -1500, 800, math.Inf(-1), 800, 300), 0.8, -1500, 800, 300, 0},
-		{"at 0% at the battery charge limit", newDispatchBattery(testLog, measurement(0, 10, 90, 5), api.BatteryNormal, 5, -1500, 800, -1000, 800, 200), -0.125, -800, -800, -800, 1000},
-		{"at 100% at the battery discharge limit", newDispatchBattery(testLog, measurement(100, 10, 90, 5), api.BatteryNormal, 5, -1500, 3000, math.Inf(-1), 500, 300), 1.125, 800, 800, 800, -500},
-		{"hybrid below min soc stores its pv", newDispatchBattery(testLog, measurement(5, 10, 90, 5), api.BatteryNormal, 5, 0, 3000, -2000, 3000, 1000), -0.0625, 0, 500, 500, 500},
-		{"hybrid: own pv on top of discharge", newDispatchBattery(testLog, measurement(50, 10, 90, 5), api.BatteryNormal, 5, 0, 7000, -3000, 3000, 4000), 0.5, 1000, 7000, 4000, 0},
-		{"hybrid: AC limit", newDispatchBattery(testLog, measurement(50, 10, 90, 5), api.BatteryNormal, 5, 0, 5000, -3000, 3000, 4000), 0.5, 1000, 5000, 4000, 0},
-		{"hybrid in holddischarge: own pv only", newDispatchBattery(testLog, measurement(50, 10, 90, 5), api.BatteryHoldDischarge, 5, 0, 7000, -3000, 3000, 4000), 0.5, 1000, 4000, 4000, 0},
-		{"pv beyond the battery charge limit passes", newDispatchBattery(testLog, measurement(50, 10, 90, 5), api.BatteryNormal, 5, 0, 5000, -3000, 5000, 4000), 0.5, 1000, 5000, 4000, 0},
-		{"pv beyond the charge limit and max discharge", newDispatchBattery(testLog, measurement(50, 10, 90, 5), api.BatteryNormal, 5, 0, 5000, -3000, 5000, 7000), 0.5, 4000, 5000, 5000, 0},
-		{"pv beyond the charge limit in holddischarge", newDispatchBattery(testLog, measurement(50, 10, 90, 5), api.BatteryHoldDischarge, 5, 0, 5000, -3000, 5000, 4000), 0.5, 1000, 4000, 4000, 0},
-		{"charges from own pv only", newDispatchBattery(testLog, measurement(50, 10, 90, 5), api.BatteryNormal, 5, 0, 800, math.Inf(-1), 800, 300), 0.5, 0, 800, 300, 0},
-		{"charges from own pv only, full", newDispatchBattery(testLog, measurement(95, 10, 90, 5), api.BatteryNormal, 5, 0, 800, math.Inf(-1), 800, 300), 1.0625, 550, 800, 550, -250},
+		{"at 0% with min soc 0%: not charged", newDispatchBattery(testLog, measurement(0, 0, 80, 5), api.BatteryNormal, true, 5, -1500, 800, math.Inf(-1), 800, 200), 0, -1500, 200, 200, 0},
+		{"at 100% with max soc 100%: not discharged", newDispatchBattery(testLog, measurement(100, 20, 100, 5), api.BatteryNormal, true, 5, -1500, 800, math.Inf(-1), 800, 300), 1, 300, 800, 300, 0},
+		{"max soc above 100%: not discharged", newDispatchBattery(testLog, measurement(100, 20, 120, 4), api.BatteryNormal, true, 4, -1500, 800, math.Inf(-1), 800, 300), 0.8, -1500, 800, 300, 0},
+		{"uncontrolled above max soc: prefers to discharge", newDispatchBattery(testLog, measurement(100, 10, 90, 5), api.BatteryNormal, false, 5, 0, 5500, math.Inf(-1), 5500, 0), 1.125, 0, 5500, 5500, -5500},
+		{"uncontrolled above max soc in holddischarge: not discharged", newDispatchBattery(testLog, measurement(100, 10, 90, 5), api.BatteryHoldDischarge, false, 5, 0, 5500, math.Inf(-1), 5500, 0), 1.125, 0, 0, 0, 0},
+		{"uncontrolled below min soc in holdcharge: not charged", newDispatchBattery(testLog, measurement(5, 10, 90, 5), api.BatteryHoldCharge, false, 5, 0, 3000, -3000, 3000, 1000), -0.0625, 1000, 1000, 1000, 0},
+		{"at 0% at the battery charge limit", newDispatchBattery(testLog, measurement(0, 10, 90, 5), api.BatteryNormal, true, 5, -1500, 800, -1000, 800, 200), -0.125, -800, -800, -800, 1000},
+		{"at 100% at the battery discharge limit", newDispatchBattery(testLog, measurement(100, 10, 90, 5), api.BatteryNormal, true, 5, -1500, 3000, math.Inf(-1), 500, 300), 1.125, 800, 800, 800, -500},
+		{"hybrid below min soc prefers to store its pv", newDispatchBattery(testLog, measurement(5, 10, 90, 5), api.BatteryNormal, false, 5, 0, 3000, -2000, 3000, 1000), -0.0625, 0, 1000, 500, 500},
+		{"hybrid: own pv on top of discharge", newDispatchBattery(testLog, measurement(50, 10, 90, 5), api.BatteryNormal, false, 5, 0, 7000, -3000, 3000, 4000), 0.5, 1000, 7000, 4000, 0},
+		{"hybrid: AC limit", newDispatchBattery(testLog, measurement(50, 10, 90, 5), api.BatteryNormal, false, 5, 0, 5000, -3000, 3000, 4000), 0.5, 1000, 5000, 4000, 0},
+		{"hybrid in holddischarge: own pv only", newDispatchBattery(testLog, measurement(50, 10, 90, 5), api.BatteryHoldDischarge, false, 5, 0, 7000, -3000, 3000, 4000), 0.5, 1000, 4000, 4000, 0},
+		{"pv beyond the battery charge limit passes", newDispatchBattery(testLog, measurement(50, 10, 90, 5), api.BatteryNormal, false, 5, 0, 5000, -3000, 5000, 4000), 0.5, 1000, 5000, 4000, 0},
+		{"pv beyond the charge limit and max discharge", newDispatchBattery(testLog, measurement(50, 10, 90, 5), api.BatteryNormal, false, 5, 0, 5000, -3000, 5000, 7000), 0.5, 4000, 5000, 5000, 0},
+		{"pv beyond the charge limit in holddischarge", newDispatchBattery(testLog, measurement(50, 10, 90, 5), api.BatteryHoldDischarge, false, 5, 0, 5000, -3000, 5000, 4000), 0.5, 1000, 4000, 4000, 0},
+		{"charges from own pv only", newDispatchBattery(testLog, measurement(50, 10, 90, 5), api.BatteryNormal, false, 5, 0, 800, math.Inf(-1), 800, 300), 0.5, 0, 800, 300, 0},
+		{"charges from own pv only, full", newDispatchBattery(testLog, measurement(95, 10, 90, 5), api.BatteryNormal, false, 5, 0, 800, math.Inf(-1), 800, 300), 1.0625, 300, 800, 550, -250},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := tc.b
@@ -217,7 +232,7 @@ func TestNewDispatchBattery(t *testing.T) {
 	}
 
 	// unknown soc limits
-	b := newDispatchBattery(testLog, types.Measurement{Soc: new(50.0)}, api.BatteryNormal, 3, -1500, 800, math.Inf(-1), 800, 0)
+	b := newDispatchBattery(testLog, types.Measurement{Soc: new(50.0)}, api.BatteryNormal, true, 3, -1500, 800, math.Inf(-1), 800, 0)
 	assert.Equal(t, 3.0, b.usableCapacity)
 	assert.Equal(t, 0.5, b.scaledSoc)
 }
@@ -235,13 +250,13 @@ func TestMeasuredCapacity(t *testing.T) {
 
 func TestNewDispatchBatteryInvalidSocLimits(t *testing.T) {
 	m := types.Measurement{Soc: new(50.0), MinSoc: new(math.NaN()), MaxSoc: new(90.0)}
-	b := newDispatchBattery(testLog, m, api.BatteryNormal, 3, -1500, 800, math.Inf(-1), 800, 0)
+	b := newDispatchBattery(testLog, m, api.BatteryNormal, true, 3, -1500, 800, math.Inf(-1), 800, 0)
 	assert.Equal(t, 0.5, b.scaledSoc)
 	assert.Equal(t, 3.0, b.usableCapacity)
 }
 
 func TestDispatchBatteryString(t *testing.T) {
-	b := newDispatchBattery(testLog, measurement(95, 10, 90, 5), api.BatteryNormal, 5, -1500, 800, math.Inf(-1), 800, 300)
+	b := newDispatchBattery(testLog, measurement(95, 10, 90, 5), api.BatteryNormal, true, 5, -1500, 800, math.Inf(-1), 800, 300)
 	b.name = "battery"
 	assert.Equal(t, "battery (normal): soc 106%, capacity 4.0kWh, pv 300W, target charge -250W, ac 550..800W", b.String())
 }
@@ -302,8 +317,8 @@ func TestConsumptionPercentile(t *testing.T) {
 func TestDispatchTotal(t *testing.T) {
 	// preferred 200 and 800W own pv
 	bb := []dispatchBattery{
-		newDispatchBattery(testLog, measurement(55, 10, 100, 5), api.BatteryNormal, 5, -1500, 800, math.Inf(-1), 800, 200),
-		newDispatchBattery(testLog, measurement(55, 10, 100, 10), api.BatteryNormal, 10, 0, 5800, math.Inf(-1), 5800, 800),
+		newDispatchBattery(testLog, measurement(55, 10, 100, 5), api.BatteryNormal, true, 5, -1500, 800, math.Inf(-1), 800, 200),
+		newDispatchBattery(testLog, measurement(55, 10, 100, 10), api.BatteryNormal, false, 10, 0, 5800, math.Inf(-1), 5800, 800),
 	}
 
 	normal := func(low, high float64) float64 {
@@ -316,15 +331,15 @@ func TestDispatchTotal(t *testing.T) {
 	assert.Equal(t, 1000.0, normal(300, 1800), "fluctuating: preferred")
 
 	// below min soc charging 850W of the 200W pv and 1500W AC charge, preferred -650W, preferred 150W together
-	bb[0] = newDispatchBattery(testLog, measurement(5, 10, 100, 5), api.BatteryNormal, 5, -1500, 800, math.Inf(-1), 800, 200)
+	bb[0] = newDispatchBattery(testLog, measurement(5, 10, 100, 5), api.BatteryNormal, true, 5, -1500, 800, math.Inf(-1), 800, 200)
 	assert.Equal(t, 1500.0, normal(1500, 2500), "deficit: the other covers the target charge too")
 	assert.Equal(t, []float64{-650, 2150}, dispatchBatteryPower(bb, 1500))
 	assert.Equal(t, 100.0, normal(0, 100), "surplus: high consumption")
 
 	// above max soc discharging 250W next to its 300W pv, preferred 550W, into a battery that can take it
 	full := []dispatchBattery{
-		newDispatchBattery(testLog, measurement(95, 10, 90, 5), api.BatteryNormal, 5, -1500, 800, math.Inf(-1), 800, 300),
-		newDispatchBattery(testLog, measurement(50, 10, 100, 5), api.BatteryNormal, 5, -1500, 800, math.Inf(-1), 800, 0),
+		newDispatchBattery(testLog, measurement(95, 10, 90, 5), api.BatteryNormal, true, 5, -1500, 800, math.Inf(-1), 800, 300),
+		newDispatchBattery(testLog, measurement(50, 10, 100, 5), api.BatteryNormal, true, 5, -1500, 800, math.Inf(-1), 800, 0),
 	}
 	assert.Equal(t, 300.0, dispatchTotal(full, api.BatteryNormal, 100, 300, 1000, -1000), "surplus: target discharge to the other")
 	assert.Equal(t, []float64{550, -250}, dispatchBatteryPower(full, 300))
@@ -335,7 +350,7 @@ func TestDispatchTotalForced(t *testing.T) {
 
 	// charging -1500..0W next to a battery pinned charging 1000W
 	charge := []dispatchBattery{
-		newDispatchBattery(testLog, measurement(50, 10, 100, 5), api.BatteryCharge, 5, -1500, 800, math.Inf(-1), 800, 200),
+		newDispatchBattery(testLog, measurement(50, 10, 100, 5), api.BatteryCharge, true, 5, -1500, 800, math.Inf(-1), 800, 200),
 		pinnedDispatchBattery(testLog, types.Measurement{}, api.BatteryCharge, 5, 0, -1000),
 	}
 
@@ -354,7 +369,7 @@ func TestDispatchTotalForced(t *testing.T) {
 
 	// discharging 0..800W
 	discharge := []dispatchBattery{
-		newDispatchBattery(testLog, measurement(50, 10, 100, 5), api.BatteryDischarge, 5, -1500, 800, math.Inf(-1), 800, 200),
+		newDispatchBattery(testLog, measurement(50, 10, 100, 5), api.BatteryDischarge, true, 5, -1500, 800, math.Inf(-1), 800, 200),
 	}
 
 	for _, tc := range []struct {
@@ -771,7 +786,7 @@ func TestDispatchBatteryPowerProperties(t *testing.T) {
 				minDC = -between(100, 3000)
 			}
 
-			bb[i] = newDispatchBattery(testLog, m, modes[rnd.IntN(len(modes))], capacity, -maxCharge, between(100, 3000), minDC, between(100, 3000), between(0, 2000))
+			bb[i] = newDispatchBattery(testLog, m, modes[rnd.IntN(len(modes))], maxCharge > 0, capacity, -maxCharge, between(100, 3000), minDC, between(100, 3000), between(0, 2000))
 
 			switch rnd.IntN(6) {
 			case 0:
